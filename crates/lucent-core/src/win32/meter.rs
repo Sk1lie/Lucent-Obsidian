@@ -51,7 +51,7 @@ pub fn level(source: &str) -> f32 {
         }
     }
     if !STARTED.swap(true, Ordering::Relaxed) {
-        let _ = std::thread::Builder::new().name("lucent-meter".into()).spawn(run);
+        let _ = std::thread::Builder::new().name("lucent-meter".into()).stack_size(256 * 1024).spawn(run);
     }
     if source.is_empty() { 0.0 } else { f32::from_bits(LEVEL.load(Ordering::Relaxed)) }
 }
@@ -99,6 +99,11 @@ fn run() {
     loop {
         if now_ms().saturating_sub(ASKED.load(Ordering::Relaxed)) > 1000 {
             LEVEL.store(0, Ordering::Relaxed);
+            if !ms.is_empty() {
+                ms.clear();
+                ms.shrink_to_fit();
+                key.clear();
+            }
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }

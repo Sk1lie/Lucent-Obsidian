@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0c10">
+<title>Lucent Phone Link</title>
+<style>
+  :root { --bg:#0b0c10; --card:#151821; --border:#262b38; --text:#f3f5f8; --muted:#8f98aa; --accent:#0a84ff; --green:#30d158; --red:#ff453a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); padding:16px 14px 40px; }
+  .wrap { max-width:520px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }
+  header { display:flex; align-items:center; justify-content:space-between; }
+  h1 { font-size:19px; margin:0; font-weight:700; letter-spacing:-0.01em; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:var(--card); border:1px solid var(--border); color:var(--muted); display:flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
+  .dot.ok { background:var(--green); }
+  .dot.err { background:var(--red); }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0; }
+  textarea { width:100%; min-height:76px; background:#0e1017; color:var(--text); border:1px solid var(--border); border-radius:10px; padding:10px; font:inherit; font-size:14px; resize:vertical; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button, .btn { border:0; border-radius:10px; padding:10px 14px; font:inherit; font-size:14px; font-weight:600; cursor:pointer; background:#232836; color:var(--text); flex:1; text-align:center; text-decoration:none; }
+  button.primary { background:var(--accent); color:#fff; }
+  button.danger { background:rgba(255,69,58,.18); color:var(--red); border:1px solid rgba(255,69,58,.35); }
+  button:active { transform:scale(.98); }
+  .pc-box { background:#0e1017; border:1px solid var(--border); border-radius:10px; padding:10px; font-size:14px; white-space:pre-wrap; word-break:break-word; min-height:42px; color:var(--text); }
+  .pc-box.empty { color:var(--muted); }
+  .file-list { display:flex; flex-direction:column; gap:8px; }
+  .file-item { display:flex; align-items:center; justify-content:space-between; gap:10px; background:#0e1017; border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+  .file-name { font-size:14px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .file-size { font-size:12px; color:var(--muted); }
+  .prog { width:100%; height:6px; background:#0e1017; border-radius:4px; overflow:hidden; display:none; }
+  .prog > div { height:100%; width:0%; background:var(--accent); transition:width .1s; }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  .toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:#1f2432; border:1px solid var(--border); color:#fff; padding:9px 14px; border-radius:10px; font-size:13px; opacity:0; pointer-events:none; transition:opacity .2s; z-index:99; }
+  .toast.show { opacity:1; }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Lucent Link</h1>
+    <div class="pill"><span id="dot" class="dot"></span><span id="status">Connecting…</span></div>
+  </header>
+
+  <section class="card">
+    <h2>Clipboard</h2>
+    <div id="pcText" class="pc-box empty">No text sent from PC yet</div>
+    <div class="row">
+      <button id="copyPcBtn">Copy</button>
+      <button id="pullPcBtn">Read PC clipboard</button>
+    </div>
+    <textarea id="sendText" placeholder="Paste or type text to copy to PC…"></textarea>
+    <div class="row">
+      <button id="sendClipBtn" class="primary">Send to PC clipboard</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Files (up to 256 MB)</h2>
+    <input id="fileInput" type="file" multiple style="display:none">
+    <div class="row">
+      <button id="uploadBtn" class="primary">Send files to PC</button>
+    </div>
+    <div id="uploadProg" class="prog"><div id="uploadBar"></div></div>
+    <div id="uploadInfo" class="muted"></div>
+    <div id="pcFiles" class="file-list"></div>
+  </section>
+
+  <section class="card">
+    <h2>Remote</h2>
+    <div class="row" style="justify-content:space-between">
+      <span class="muted">Volume</span>
+      <span id="volVal" class="muted">–</span>
+    </div>
+    <input id="volSlider" type="range" min="0" max="100" value="50">
+    <div class="row">
+      <button id="muteBtn">Mute</button>
+      <button id="prevBtn">⏮</button>
+      <button id="playBtn" class="primary">⏯</button>
+      <button id="nextBtn">⏭</button>
+    </div>
+    <div class="row">
+      <button id="lockBtn" class="danger">Lock PC</button>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

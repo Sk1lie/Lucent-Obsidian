@@ -39,6 +39,8 @@ pub fn run(pid: u32) {
             super::appbar::repair_from_persisted();
             return;
         };
+        // Release startup pages before blocking indefinitely on Lucent's handle.
+        super::working_set::trim_own_working_set();
         let waited = WaitForSingleObject(handle, INFINITE);
         let mut code = 0u32;
         let _ = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code);

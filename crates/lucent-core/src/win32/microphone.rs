@@ -122,11 +122,21 @@ fn apps_in_use() -> Vec<String> {
 // WASAPI: default capture device
 // ---------------------------------------------------------------------------------------------
 
-fn default_mic() -> Option<IMMDevice> {
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+fn default_mic() -> Option<(ComGuard, IMMDevice)> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()
+        let device = enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
+        Some((guard, device))
     }
 }
 
@@ -148,13 +158,13 @@ fn read(device: &IMMDevice) -> MicState {
 /// Polled by the widget while the dock is visible.
 pub fn state() -> MicState {
     match default_mic() {
-        Some(device) => read(&device),
+        Some((_com, device)) => read(&device),
         None => MicState { in_use: apps_in_use(), ..Default::default() },
     }
 }
 
 pub fn set_mute(muted: bool) -> Result<MicState, String> {
-    let device = default_mic().ok_or("no microphone found")?;
+    let (_com, device) = default_mic().ok_or("no microphone found")?;
     unsafe {
         let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
         endpoint.SetMute(muted, &LUCENT_MIC_CONTEXT).map_err(|e| e.to_string())?;

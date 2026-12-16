@@ -208,10 +208,13 @@ fn long_collections() -> Vec<Vec<u16>> {
             let Ok(h) = CreateFileW(PCWSTR(path.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None) else { continue };
             let mut pre = PHIDP_PREPARSED_DATA::default();
             let mut caps = HIDP_CAPS::default();
-            let ok = HidD_GetPreparsedData(h, &mut pre) && HidP_GetCaps(pre, &mut caps).is_ok();
-            if ok {
+            let ok = if HidD_GetPreparsedData(h, &mut pre) {
+                let got = HidP_GetCaps(pre, &mut caps).is_ok();
                 let _ = HidD_FreePreparsedData(pre);
-            }
+                got
+            } else {
+                false
+            };
             let _ = CloseHandle(h);
             if ok && caps.UsagePage >= 0xFF00 && caps.OutputReportByteLength == 20 {
                 out.push(path);

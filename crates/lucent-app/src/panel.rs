@@ -121,7 +121,7 @@ impl Panel {
                 g
             }
         };
-        let renderer = GlassRenderer::new(&gpu, surface, 64, 64, lang.code())?;
+        let renderer = GlassRenderer::new(&gpu, surface, 1, 1, lang.code())?;
         let mut panel = Panel {
             matte: false,
             scale: window.scale_factor(),
@@ -167,10 +167,6 @@ impl Panel {
         overlay::place(self.hwnd, r);
         let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
         self.renderer.resize(w, h);
-        // The flat frame the glass refracts: nothing to capture, nothing to refresh.
-        if !self.renderer.has_frame() {
-            self.renderer.upload(32, 16, &[0x20u8, 0x20, 0x20, 0xFF].repeat(32 * 16));
-        }
         self.sync_region();
         self.sync_capture();
         self.dirty = true;
@@ -220,7 +216,7 @@ impl Panel {
         self.live = label;
         self.inner = [0.0, 0.0, 32.0, 16.0];
         if self.live.is_none() {
-            self.renderer.upload(32, 16, &[0x20u8, 0x20, 0x20, 0xFF].repeat(32 * 16));
+            self.renderer.release_hidden();
         }
         self.sync_capture();
         self.dirty = true;
@@ -288,6 +284,13 @@ impl Panel {
             overlay::hide(self.hwnd);
             self.input = Input::default();
         }
+    }
+
+    /// Release GPU swapchain backbuffers, blur chain and glyph atlas while the panel stays hidden.
+    pub fn release_hidden(&mut self) {
+        self.renderer.release_hidden();
+        self.renderer.resize(1, 1);
+        self.dirty = true;
     }
 
     pub fn redraw(&self) {

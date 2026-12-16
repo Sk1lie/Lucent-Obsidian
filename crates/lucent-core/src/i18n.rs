@@ -970,16 +970,16 @@ mod tests {
             ("pl", pairs(include_str!("../i18n/locales/pl.ts"), "= {")),
         ];
         assert_eq!(locales.len() + 1, CODES.len(), "a UI language has no dictionary here");
-        let en_map: std::collections::HashMap<_, _> = en.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let en_map: std::collections::HashMap<_, _> = en.iter().copied().collect();
         for (lang, dict) in &locales {
             let mut seen = std::collections::HashSet::new();
-            for (k, v) in dict {
-                assert!(seen.insert(k.as_str()), "{lang}: duplicate key {k}");
-                let en_v = en_map.get(k.as_str()).unwrap_or_else(|| panic!("{lang}: unknown key {k}"));
+            for &(k, v) in dict {
+                assert!(seen.insert(k), "{lang}: duplicate key {k}");
+                let en_v = en_map.get(k).unwrap_or_else(|| panic!("{lang}: unknown key {k}"));
                 assert!(!v.trim().is_empty(), "{lang}: {k} is empty");
                 assert_eq!(placeholders(v), placeholders(en_v), "{lang}: {k} placeholders differ");
             }
-            let missing: Vec<_> = en.iter().map(|(k, _)| k.as_str()).filter(|k| !seen.contains(k)).collect();
+            let missing: Vec<_> = en.iter().map(|&(k, _)| k).filter(|k| !seen.contains(k)).collect();
             assert!(missing.is_empty(), "{lang}: missing {missing:?}");
         }
         assert_eq!(placeholders("Hi {name}, {n} × {w}"), ["n", "name", "w"]);
@@ -1012,7 +1012,7 @@ mod tests {
             assert_eq!(lang.code(), *code);
             for text in texts {
                 let key = DOCK_KEYS[text as usize];
-                let ts = &dict.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("{code}: no {key}")).1;
+                let ts = dict.iter().find(|&&(k, _)| k == key).unwrap_or_else(|| panic!("{code}: no {key}")).1;
                 assert_eq!(dock(lang, text), ts, "{code} {key}");
             }
         }

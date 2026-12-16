@@ -52,7 +52,7 @@ if ($Sign) {
         pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         platforms = [ordered]@{
             "windows-x86_64" = [ordered]@{
-                url       = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/download/v$version/$name"
+                url       = "https://github.com/Sk1lie/Lucent-Obsidian/releases/download/v$version/$name"
                 signature = (Get-Content -Raw "$setup.sig").Trim()
                 sha256    = $hash
             }

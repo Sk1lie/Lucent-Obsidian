@@ -1,0 +1,23 @@
+[package]
+name = "lucent-wallpaper"
+description = "Native, zero-copy live wallpaper engine for Lucent Obsidian (WMF D3D11 video + wgpu DX12 WGSL shaders & images)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+lucent-core = { path = "../lucent-core" }
+lucent-render = { path = "../lucent-render" }
+wgpu = { version = "31", default-features = false, features = ["dx12", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+windows.workspace = true
+windows-core.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }

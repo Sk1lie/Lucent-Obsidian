@@ -19,17 +19,6 @@ pub const KNOWN_SECRETS: &[&str] = &[
     "xai_team_id",
     "deepseek_api_key",
     "glm_api_key",
-    "stripe_api_key",
-    "polar_access_token",
-    "dodo_api_key",
-    "datafast_api_key",
-    "github_token",
-    "gmail_oauth_token",
-    "gmail_app_password",
-    "x_bearer_token",
-    "youtube_api_key",
-    "instagram_access_token",
-    "api_counter_token",
     "ics_urls",
 ];
 

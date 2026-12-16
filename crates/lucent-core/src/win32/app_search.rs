@@ -541,6 +541,9 @@ fn watch_loop() {
         let events = SHCNE_CREATE.0 | SHCNE_DELETE.0 | SHCNE_RENAMEITEM.0 | SHCNE_UPDATEDIR.0 | SHCNE_MKDIR.0 | SHCNE_RMDIR.0 | SHCNE_RENAMEFOLDER.0;
         let sources = SHCNRF_SOURCE(SHCNRF_ShellLevel.0 | SHCNRF_InterruptLevel.0 | SHCNRF_NewDelivery.0);
         if SHChangeNotifyRegister(hwnd, sources, events as i32, WM_APPS_CHANGED, entries.len() as i32, entries.as_ptr()) == 0 {
+            for e in entries {
+                windows::Win32::UI::Shell::ILFree(Some(e.pidl));
+            }
             // The 60 s stale-while-revalidate rescan still picks new apps up.
             eprintln!("[lucent] SHChangeNotifyRegister failed; app index falls back to its TTL");
             return;

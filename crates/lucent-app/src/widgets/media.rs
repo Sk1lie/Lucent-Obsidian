@@ -534,6 +534,7 @@ pub fn frame_file(data: &crate::widgets::Data, instance: &str) -> Option<String>
     parse_frame(raw).source.filter(|(k, _)| k == "file").map(|(_, n)| n)
 }
 
+#[allow(dead_code)]
 pub fn frame_ratio(data: &crate::widgets::Data, instance: &str) -> f32 {
     data.get(&format!("note:media-frame:{instance}")).as_str().map_or(1.0, |raw| if raw.is_empty() { 1.0 } else { parse_frame(raw).ratio })
 }

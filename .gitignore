@@ -1,7 +1,10 @@
 target/
+dist/
 *.db
 *.db-wal
 *.db-shm
 *.key
 .env
 sweep.timestamp
+AGENTS.md
+docs/new-widgets-plan.md

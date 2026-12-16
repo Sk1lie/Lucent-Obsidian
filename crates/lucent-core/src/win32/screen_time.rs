@@ -76,8 +76,8 @@ pub fn start(app: HostRef) {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            let automation: Option<IUIAutomation> =
-                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+            let mut automation: Option<IUIAutomation> = None;
+            let mut automation_tried = false;
             let mut pending: HashMap<(String, u32, String, String), i64> = HashMap::new();
             let mut domain_cache: HashMap<(isize, String), Option<String>> = HashMap::new();
             let mut last_flush = Instant::now();
@@ -96,6 +96,11 @@ pub fn start(app: HostRef) {
                         if lower != "lockapp" && pid != std::process::id() {
                             let mut domain = String::new();
                             if BROWSERS.contains(&lower.as_str()) {
+                                // Lazily instantiate UIAutomation only when a browser actually takes focus.
+                                if !automation_tried {
+                                    automation_tried = true;
+                                    automation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+                                }
                                 if let Some(automation) = &automation {
                                     let title = window_title(fg);
                                     let key = (fg.0 as isize, title);

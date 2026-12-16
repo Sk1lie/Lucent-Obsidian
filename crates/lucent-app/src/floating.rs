@@ -17,8 +17,8 @@ use crate::widgets::Data;
 /// Tallest a floating picture may be drawn (CSS px).
 const MAX_H: f32 = 1200.0;
 /// Decode height, and RAM a GIF's decoded frames may take (past it every other frame goes, its time doubled).
-const DECODE_H: u32 = 480;
-const FRAME_BUDGET: usize = 192 << 20;
+const DECODE_H: u32 = 360;
+const FRAME_BUDGET: usize = 32 << 20;
 const MIN_H: f32 = 64.0;
 const RADIUS: f32 = 14.0;
 /// The glass rim around the picture, CSS px.
@@ -152,7 +152,7 @@ mod tests {
         let px = vec![0u8; 800 * 450 * 4];
         let frames = (0..400).map(|_| (px.clone(), std::time::Duration::from_millis(40))).collect();
         let m = thin(Media { w: 800, h: 450, frames });
-        assert!(m.frames.len() * 800 * 450 * 4 <= FRAME_BUDGET && m.frames.len() >= 100, "{}", m.frames.len());
+        assert!(m.frames.len() * 800 * 450 * 4 <= FRAME_BUDGET && m.frames.len() >= 10, "{}", m.frames.len());
         let total: std::time::Duration = m.frames.iter().map(|f| f.1).sum();
         assert_eq!(total, std::time::Duration::from_millis(16_000));
     }

@@ -140,6 +140,11 @@ impl Layers {
         !self.slots.contains_key(key) && self.asked.insert(key.to_string())
     }
 
+    /// True if this window requested `key` and still needs it uploaded.
+    pub fn wanted(&self, key: &str) -> bool {
+        self.asked.contains(key) && !self.slots.contains_key(key)
+    }
+
     /// A layer for a freshly loaded `key`: a free one, else the least recently used one.
     pub fn assign(&mut self, key: &str) -> u32 {
         self.tick += 1;
@@ -189,10 +194,14 @@ impl Pictures {
 /// read from `widget_media` only).
 pub fn picture_bytes(src: &str) -> Option<Vec<u8>> {
     use base64::Engine;
-    match src.strip_prefix("data:") {
-        Some(rest) => base64::engine::general_purpose::STANDARD.decode(rest.split_once(',')?.1.trim()).ok(),
-        None => lucent_core::storage::media::read(src).map(|(b, _)| b),
+    if let Some(rest) = src.strip_prefix("data:") {
+        return base64::engine::general_purpose::STANDARD.decode(rest.split_once(',')?.1.trim()).ok();
     }
+    if let Some(thumb) = src.strip_prefix("wpthumb:") {
+        let path = lucent_core::storage::wallpapers::thumb_path(thumb)?;
+        return std::fs::read(path).ok();
+    }
+    lucent_core::storage::media::read(src).map(|(b, _)| b)
 }
 
 /// Encoded image (first frame) -> one picture layer: fitted inside `PICTURE_SIZE` square, aspect kept, centred;

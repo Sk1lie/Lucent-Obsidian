@@ -42,9 +42,13 @@ use super::sentinel;
 
 /// Unpinned items kept (Windows' own Win+V keeps 25).
 const MAX_RECENT: usize = 25;
+/// Total RAM budget for unpinned clipboard payloads (newest item is always kept).
+const MAX_RECENT_BYTES: usize = 16 << 20;
 /// Larger texts are skipped (they are pasted from their source anyway).
 const MAX_TEXT_UNITS: usize = 1_000_000;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+/// Max raw clipboard image buffer read from Windows (prevents huge HGLOBAL copies).
+const MAX_RAW_IMAGE_BYTES: usize = 160 << 20;
 const THUMB_PX: u32 = 240;
 /// Text sent to the UI per item (the full text stays here for paste-back).
 const PREVIEW_CHARS: usize = 400;
@@ -110,6 +114,15 @@ static STARTED: OnceCell<Result<(), String>> = OnceCell::new();
 
 /// Newest first. Copying something already in the list moves it to the top (keeping its id and
 /// pin); unpinned items beyond `max_recent` fall off the end, pinned ones never do.
+impl Entry {
+    fn payload_bytes(&self) -> usize {
+        match &self.content {
+            Content::Text(s) => s.len(),
+            Content::Image { png, thumb, .. } => png.len() + thumb.len(),
+        }
+    }
+}
+
 fn push_entry(entries: &mut Vec<Entry>, mut entry: Entry, max_recent: usize) {
     if let Some(pos) = entries.iter().position(|e| e.content == entry.content) {
         let existing = entries.remove(pos);
@@ -118,12 +131,14 @@ fn push_entry(entries: &mut Vec<Entry>, mut entry: Entry, max_recent: usize) {
     }
     entries.insert(0, entry);
     let mut recent = 0;
+    let mut recent_bytes = 0usize;
     entries.retain(|e| {
         if e.pinned {
             return true;
         }
         recent += 1;
-        recent <= max_recent
+        recent_bytes = recent_bytes.saturating_add(e.payload_bytes());
+        recent <= max_recent && (recent == 1 || recent_bytes <= MAX_RECENT_BYTES)
     });
 }
 
@@ -164,6 +179,14 @@ fn view(e: &Entry) -> ClipView {
 
 pub fn list() -> Vec<ClipView> {
     ENTRIES.lock().iter().map(view).collect()
+}
+
+/// Full text of a history entry (used by Clipboard's embedded QR view so items >400 chars aren't truncated).
+pub fn item_text(id: u64) -> Option<String> {
+    ENTRIES.lock().iter().find(|e| e.id == id).and_then(|e| match &e.content {
+        Content::Text(s) => Some(s.clone()),
+        Content::Image { .. } => None,
+    })
 }
 
 /// Start the listener once (blocks until its window exists). Loads the pinned items first.
@@ -380,14 +403,17 @@ fn available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
 }
 
-/// Bytes of a clipboard format (clipboard must be open).
-fn read_bytes(format: u32) -> Option<Vec<u8>> {
+/// Bytes of a clipboard format, rejected before copying if larger than `max_bytes`.
+fn read_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let handle = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
         let ptr = GlobalLock(global) as *const u8;
-        if ptr.is_null() || size == 0 {
+        if ptr.is_null() {
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
@@ -402,7 +428,7 @@ fn is_private() -> bool {
         return true;
     }
     let history = format_id(w!("CanIncludeInClipboardHistory"));
-    available(history) && read_bytes(history).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
+    available(history) && read_bytes(history, 64).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0)
 }
 
 fn capture(owner: HWND) {
@@ -414,6 +440,7 @@ fn capture(owner: HWND) {
         read_content()
     };
     let Some(content) = content else { return };
+    let is_image = matches!(content, Content::Image { .. });
     let views = {
         let mut entries = ENTRIES.lock();
         let entry = Entry { id: NEXT_ID.fetch_add(1, Ordering::SeqCst), pinned: false, at: chrono::Utc::now().timestamp_millis(), content };
@@ -421,11 +448,14 @@ fn capture(owner: HWND) {
         entries.iter().map(view).collect::<Vec<_>>()
     };
     broadcast(&views);
+    if is_image {
+        super::request_trim(Duration::from_secs(2));
+    }
 }
 
 fn read_content() -> Option<Content> {
     if available(u32::from(CF_UNICODETEXT.0)) {
-        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0))?;
+        let bytes = read_bytes(u32::from(CF_UNICODETEXT.0), (MAX_TEXT_UNITS + 1) * 2)?;
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
         if units.len() > MAX_TEXT_UNITS {
             return None;
@@ -434,14 +464,24 @@ fn read_content() -> Option<Content> {
         return (!text.trim().is_empty()).then_some(Content::Text(text));
     }
     let png_format = format_id(w!("PNG"));
-    let rgba = if available(png_format) {
-        read_bytes(png_format).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok())
-    } else if available(u32::from(CF_DIB.0)) {
-        read_bytes(u32::from(CF_DIB.0)).and_then(|dib| decode_dib(&dib))
-    } else {
-        None
-    }?;
-    image_content(rgba)
+    if available(png_format) {
+        let raw_png = read_bytes(png_format, MAX_RAW_IMAGE_BYTES)?;
+        let img = image::load_from_memory_with_format(&raw_png, image::ImageFormat::Png).ok()?;
+        let (width, height) = (img.width(), img.height());
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        let thumb = encode_png(&img.thumbnail(THUMB_PX, THUMB_PX))?;
+        // Reuse the clipboard's PNG bytes directly instead of re-encoding the full image.
+        return Some(Content::Image { png: raw_png, thumb: format!("data:image/png;base64,{}", STANDARD.encode(thumb)), width, height });
+    }
+    if available(u32::from(CF_DIB.0)) {
+        let dib = read_bytes(u32::from(CF_DIB.0), MAX_RAW_IMAGE_BYTES)?;
+        let rgba = decode_dib(&dib)?;
+        drop(dib);
+        return image_content(rgba);
+    }
+    None
 }
 
 /// CF_DIB is a BMP file without its 14-byte file header: add one and let the BMP decoder handle
@@ -603,6 +643,78 @@ pub fn copy_file_and_text(path: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Bottom-up 32-bit BI_RGB DIB from a top-down BGRA pixel buffer (the layout every Windows app reads).
+pub fn dib_from_bgra(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let row_bytes = (w as usize) * 4;
+    let total = row_bytes * (h as usize);
+    let mut out = Vec::with_capacity(40 + total);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // resolution + palette counts
+    if bgra.len() >= total {
+        for y in (0..h as usize).rev() {
+            let start = y * row_bytes;
+            out.extend_from_slice(&bgra[start..start + row_bytes]);
+        }
+    }
+    out
+}
+
+/// Copies a top-down BGRA image to the Windows clipboard as both `CF_DIB` and `"PNG"`.
+/// Works even when `LucentClipboardListener` is not running (uses `HWND(0)`).
+pub fn copy_image(bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return Err("invalid image dimensions".into());
+    }
+    let dib = dib_from_bgra(bgra, w, h);
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in bgra[..(w as usize) * (h as usize) * 4].chunks_exact(4) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    let png = image::RgbaImage::from_raw(w, h, rgba)
+        .and_then(|img| encode_png(&image::DynamicImage::ImageRgba8(img)));
+
+    let owner = HWND(LISTENER.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    let guard = open_clipboard(owner)?;
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    set_data(u32::from(CF_DIB.0), &dib)?;
+    if let Some(png_bytes) = png {
+        let _ = set_data(format_id(w!("PNG")), &png_bytes);
+    }
+    drop(guard);
+    OWN_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Lightweight synchronous clipboard text read: checks `is_private()` (so password managers'
+/// secrets are never exposed) and never starts the background `LucentClipboardListener` thread.
+pub fn read_text() -> Option<String> {
+    let owner = HWND(LISTENER.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    let _guard = open_clipboard(owner).ok()?;
+    if is_private() {
+        return None;
+    }
+    if !available(u32::from(CF_UNICODETEXT.0)) {
+        return None;
+    }
+    let bytes = read_bytes(u32::from(CF_UNICODETEXT.0), (MAX_TEXT_UNITS + 1) * 2)?;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.len() > MAX_TEXT_UNITS {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&units);
+    (!text.is_empty()).then_some(text)
+}
+
 /// Search answers « Copier »: one text as CF_UNICODETEXT.
 pub fn copy_text(text: &str) -> Result<(), String> {
     const CF_UNICODETEXT: u32 = 13;
@@ -692,5 +804,24 @@ mod tests {
     fn preview_is_bounded_by_characters_not_bytes() {
         let long = "é".repeat(PREVIEW_CHARS + 50);
         assert_eq!(preview(&long).chars().count(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn bgra_to_dib_has_valid_header_and_bottom_up_rows() {
+        // 2x2 top-down BGRA: row 0 = [Blue, Green], row 1 = [Red, White]
+        let bgra: Vec<u8> = vec![
+            255, 0, 0, 255,   0, 255, 0, 255,   // top row (y=0)
+            0, 0, 255, 255,   255, 255, 255, 255, // bottom row (y=1)
+        ];
+        let dib = dib_from_bgra(&bgra, 2, 2);
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+        assert_eq!(i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]), 2);
+        assert_eq!(i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]), 2);
+        assert_eq!(u16::from_le_bytes([dib[14], dib[15]]), 32);
+        assert_eq!(u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]), 0);
+        // Bottom-up: row 1 comes first in DIB pixel data
+        assert_eq!(&dib[40..48], &[0, 0, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(&dib[48..56], &[255, 0, 0, 255, 0, 255, 0, 255]);
     }
 }

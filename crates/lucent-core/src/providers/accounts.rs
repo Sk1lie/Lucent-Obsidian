@@ -207,17 +207,21 @@ fn which(names: &[&str]) -> Option<PathBuf> {
     if let Some(h) = home() {
         dirs.push(h.join(".local\\bin"));
     }
+    if let Some(lad) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(lad).join("agy\\bin"));
+    }
     if let Some(ad) = std::env::var_os("APPDATA") {
         dirs.push(PathBuf::from(ad).join("npm"));
     }
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
-fn find_cli(provider: &str) -> Option<PathBuf> {
+pub fn find_cli(provider: &str) -> Option<PathBuf> {
     match provider {
         "claude" => which(&["claude.exe", "claude.cmd"]),
         "chatgpt" => which(&["codex.exe", "codex.cmd"]),
         "gemini" => which(&["gemini.exe", "gemini.cmd"]),
+        "antigravity" => which(&["agy.exe", "agy.cmd"]),
         _ => None,
     }
 }

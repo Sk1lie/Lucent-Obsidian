@@ -134,7 +134,7 @@ pub fn start<E: From<Event> + Send + 'static + std::fmt::Debug>(proxy: EventLoop
     let (poke, rx) = mpsc::channel();
     let watch = Watch { state: Arc::new(Mutex::new(State::default())), poke };
     let state = watch.state.clone();
-    let _ = std::thread::Builder::new().name("lucent-watch".into()).spawn(move || run(state, rx, proxy));
+    let _ = std::thread::Builder::new().name("lucent-watch".into()).stack_size(256 * 1024).spawn(move || run(state, rx, proxy));
     watch
 }
 

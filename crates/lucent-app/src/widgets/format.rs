@@ -107,24 +107,6 @@ pub fn int(lang: Lang, v: f64) -> String {
     if n < 0 { format!("-{out}") } else { out }
 }
 
-/// `formatCount`: grouped below 10 000, compact above (one decimal, none from 100 k to 1 M and from 10 M).
-pub fn count(lang: Lang, v: f64) -> String {
-    let a = v.abs();
-    if a < 10_000.0 {
-        return int(lang, v);
-    }
-    let digits = if (100_000.0..1_000_000.0).contains(&a) || a >= 10_000_000.0 { 0 } else { 1 };
-    let (n, unit) = if a >= 1e6 { (v / 1e6, "M") } else { (v / 1e3, "k") };
-    let unit = if lang == Lang::Fr { format!("\u{202F}{unit}") } else { unit.to_uppercase() };
-    format!("{}{unit}", max_decimal(lang, n, digits))
-}
-
-/// `formatSigned`: "+12" / "−3" (a real minus sign).
-pub fn signed(lang: Lang, v: f64) -> String {
-    let r = v.round();
-    format!("{}{}", if r >= 0.0 { "+" } else { "−" }, count(lang, r.abs()))
-}
-
 /// `formatMoney` (narrow symbol, no cents; `compact` from 10 000: "$12.3K" / "12,3 k €").
 // shortcut: a symbol table for the common currencies and a prefix / suffix rule per language instead of ICU's
 // currency patterns; other currencies print their ISO code. Use ICU4X if a market needs exact local patterns.
@@ -434,10 +416,6 @@ mod tests {
         assert_eq!(duration(Lang::Fr, 21900.0), "6h 05m");
         assert_eq!(duration(Lang::En, 21900.0), "6h 5m");
         assert_eq!(int(Lang::En, 1234567.0), "1,234,567");
-        assert_eq!(count(Lang::En, 9999.0), "9,999");
-        assert_eq!(count(Lang::En, 23640.0), "23.6K");
-        assert_eq!(count(Lang::En, 250_000.0), "250K");
-        assert_eq!(signed(Lang::En, -3.2), "−3");
         assert_eq!(money(Lang::En, 1234.0, "usd", false), "$1,234");
         assert_eq!(money(Lang::En, 12345.0, "USD", true), "$12.3K");
         assert_eq!(money(Lang::Fr, 1234.0, "EUR", false), "1\u{202F}234\u{00A0}€");

@@ -155,9 +155,7 @@ pub fn cover_key(src: &str) -> String {
 
 impl Island {
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, lang: Lang, pos: (i32, i32), exclude: bool) -> Result<Island, String> {
-        let mut panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianIsland", exclude)?;
-        panel.live = Some(LABEL.into());
-        panel.sync_capture();
+        let panel = Panel::new(event_loop, gpus, pos, (W, H), RADIUS, lang, "LucentObsidianIsland", exclude)?;
         // The music player stays over every other app.
         crate::overlay::keep_on_top(panel.hwnd, true);
         Ok(Island { panel, data: Data::default(), grip: [0.0; 4], suppressed: false, dragged: false, save_at: None, asked: String::new(), lyrics: Vec::new(), line_on: None, line_prev: String::new(), line_at: None, lyrics_pause: Default::default(), vol: Default::default(), hold: None, moved: false, big: false, shown: Value::Null, leaving: None, swap_at: None, dir: 1.0, waiting: None })
@@ -181,9 +179,14 @@ impl Island {
     /// Show or hide for the current track and fullscreen state.
     pub fn sync_visible(&mut self) {
         if self.has_track() && !self.suppressed {
+            let was_hidden = !self.panel.shown;
+            if was_hidden {
+                self.panel.place(self.panel.pos);
+            }
             self.panel.show();
-        } else {
+        } else if self.panel.shown {
             self.panel.hide();
+            self.panel.release_hidden();
         }
     }
 
@@ -372,20 +375,20 @@ impl Island {
         let pal = self.panel.ambient;
         // Live glass: the desktop behind, tinted by the cover (iOS). The cover backdrop is only the fallback.
         let live = self.panel.is_live();
-        let data = std::mem::take(&mut self.data);
+        let mut data = std::mem::take(&mut self.data);
         let vol = &mut self.vol;
         if self.big {
             let cover = text(&m, "thumbnail").to_string();
-            // The track on screen, cover included (the poller leaves an unchanged cover out of its reports).
-            let mut big_data = data.clone();
-            big_data.apply("media:state", m.clone());
+            // Swap media:state in place instead of cloning the whole Data hub on every frame (up to 240 FPS).
+            let saved_media = data.get("media:state").clone();
+            data.apply("media:state", m.clone());
             let mut theme = style.theme.clone();
             if !live && (pal.is_some() || !cover.is_empty()) {
                 theme.text = [1.0; 4];
                 theme.muted = [1.0, 1.0, 1.0, 0.62];
             }
             let style = Style { theme: &theme, ..*style };
-            let mut out = self.panel.draw(&style, &big_data, |ui, r| {
+            let mut out = self.panel.draw(&style, &data, |ui, r| {
                 // The small player's background: the cover's colours, then the blurred, darkened cover with a sheen.
                 if let Some(p) = pal.filter(|_| !live) {
                     let c = |c: [f32; 3]| [c[0] * 0.55 + 0.06, c[1] * 0.55 + 0.06, c[2] * 0.55 + 0.06, 1.0];
@@ -427,6 +430,7 @@ impl Island {
                 // The art and title row moves the card; a click there makes it small again.
                 grip = [r[0], r[1], r[2], 84.0];
             });
+            data.apply("media:state", saved_media);
             self.data = data;
             self.grip = grip;
             if let Some(w) = recheck {

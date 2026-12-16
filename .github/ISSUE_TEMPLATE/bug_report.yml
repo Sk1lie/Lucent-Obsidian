@@ -7,7 +7,7 @@ body:
       value: |
         A report with the diagnostics file is fixed much faster: it already holds the version, the screens, the GPU and the last errors, with your user name, paths and tokens masked.
 
-        **A security problem does not belong in a public issue.** Use the [Security tab](https://github.com/Ayoub-Yone/Lucent-Obsidian/security) instead.
+        **A security problem does not belong in a public issue.** Use the [Security tab](https://github.com/Sk1lie/Lucent-Obsidian/security) instead.
   - type: input
     id: version
     attributes:

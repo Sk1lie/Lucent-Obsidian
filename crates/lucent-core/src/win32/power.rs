@@ -103,6 +103,12 @@ pub fn battery_saver() -> bool {
     unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
 }
 
+/// True when the machine is currently running on battery power (`ACLineStatus == 0`).
+pub fn on_battery() -> bool {
+    let mut status = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
+}
+
 /// Turns battery saver on or off through its threshold: 100 % starts it at once (on battery), 20 % is Windows' default.
 // shortcut: no public API toggles it directly; on mains power Windows only applies it once the PC runs on battery.
 pub fn set_battery_saver(on: bool) -> Result<(), String> {

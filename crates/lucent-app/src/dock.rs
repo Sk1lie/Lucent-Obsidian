@@ -14,7 +14,7 @@ use lucent_core::win32::apps_enum::AppEntry;
 use lucent_render::{Hover, Quad, Text, TextDraw, TextStyle};
 
 use crate::hover::Droplet;
-use crate::ui::icons::{Layers, Media};
+use crate::ui::icons::Layers;
 use crate::ui::layout::{self, DockLayout, Node, Strip};
 use crate::ui::fold::{Fold, Slot};
 use crate::ui::paint::Painter;
@@ -124,10 +124,8 @@ pub enum Command {
     /// Float a copy of this `widget_media` file; or pick one to float.
     FloatPicture(String),
     FloatNew,
-    /// Save a note (an Image widget's width after an edge drag).
-    SaveNote(String, String),
-    /// A widget's side dragged to a new size (instance, span).
-    SetSpan(String, Span),
+    /// One or more widgets resized to a new span / custom pixel width.
+    SetWidths(Vec<(String, Span, Option<f32>)>),
     /// An app pinned to Lucent's Start menu (Â« Ã‰pingler au menu DÃ©marrer Â»).
     PinStart { target: String, name: String, icon_key: String },
     UnpinStart(String),
@@ -159,44 +157,6 @@ impl PartialEq for NewSettings {
     }
 }
 
-/// The bar itself dragged away from (or toward) its edge: it stays where it is dropped.
-struct Grab {
-    /// `dock_offset` when the press started and the press's y (CSS px in the window).
-    offset: f32,
-    y: f32,
-    /// `Dock::placed` then.
-    win: f32,
-    moved: bool,
-}
-
-/// The Start button's trailing edge dragged: its width in tiles follows.
-struct Resize {
-    tiles: f32,
-    x: f32,
-    /// An Image or Folder widget's trailing edge (its note id; `tiles` = its width in tile heights), else the Start button.
-    frame: Option<String>,
-    /// A sized widget's side (its index): `tiles` = its span when the drag started, snapped to 1x1 / 2x1 / 3x1.
-    widget: Option<usize>,
-    /// The bar itself: an end or its inner rim (see `BarDrag`).
-    bar: Option<BarDrag>,
-}
-
-/// The whole bar resized by hand, from what it was when the press began.
-#[derive(Clone, Copy)]
-struct BarDrag {
-    h: f32,
-    w: f32,
-    /// Ends: +1 right / -1 left. Rim: +1 grows downward (top bar) / -1 upward.
-    sign: f32,
-    /// The inner rim (the long edge facing the screen) rather than an end.
-    rim: bool,
-    y: f32,
-    /// Window height then: a bottom bar's window grows upward, shifting local y.
-    win_h: f32,
-    /// The Start button's width then, CSS px.
-    start: f32,
-}
-
 /// A widget pulled off the bar: past `PULL_OUT` from the capsule it floats where it is released.
 struct Pull {
     k: usize,
@@ -208,16 +168,8 @@ struct Pull {
 const PULL_OUT: f32 = 36.0;
 /// Room (CSS px) above / below the capsule centre the pulled drop may travel; main.rs gives the glass this much reach.
 pub const DROP_REACH: f32 = 140.0;
-/// Height (CSS px) of the band along the capsule's top and bottom rims that grabs the bar to move it.
-const GRAB_RIM: f32 = 6.0;
-/// Half-width of a resize handle on a tile's trailing side (CSS px).
-const EDGE: f32 = 10.0;
-/// How close (CSS px) to either end of the resting capsule a press grabs it to resize the whole bar.
-const BAR_END: f32 = 18.0;
-/// How far inside the capsule the handles reach (its edge items keep their clicks past that).
-const BAR_IN: f32 = 6.0;
-/// How far beyond its inner rim.
-const BAR_RIM: f32 = 9.0;
+/// Step (CSS px) for the `−` / `+` buttons on the widget context-menu width control.
+const WIDTH_STEP: f32 = 4.0;
 
 /// A widget melt: the liquid metaball that melts out of the capsule when a widget goes (and back in when one comes).
 #[derive(Clone, Copy, Debug)]
@@ -329,7 +281,8 @@ pub struct Dock {
     pub apps: Vec<AppEntry>,
     pub icons: Layers,
     pub pictures: crate::ui::icons::Pictures,
-    pub media: Option<Media>,
+    /// Custom Start button picture dimensions `(w, h)` (frames stay on `App::media` — never cloned per monitor).
+    pub media: Option<(u32, u32)>,
     pub media_frame: usize,
     /// Â« Ambiance Musique Â»: the playing cover's palette (main.rs), it wins over the glass tint.
     pub ambient: Option<[[f32; 3]; 3]>,
@@ -398,8 +351,8 @@ pub struct Dock {
     /// Adaptive bar: 0 = floating capsule, 1 = stretched along the whole edge; `wide` = a maximized app is in front.
     full: f32,
     pub wide: bool,
-    grab: Option<Grab>,
-    resize: Option<Resize>,
+    /// Dragging the width slider inside the open widget context menu.
+    menu_slider: bool,
     pull: Option<Pull>,
     wdrag: Option<WidgetDrag>,
     adrag: Option<AppsDrag>,
@@ -418,8 +371,12 @@ pub struct Dock {
     pub placed: f32,
     /// A second command an action asked for (Â« Ã‰pingler au dock et au menu DÃ©marrer Â»).
     pub pending_cmd: Option<Command>,
+    /// Widget instances currently selected for synchronized width resizing (Ctrl+click or context menu).
+    selected_widgets: Vec<String>,
     /// Widget side effects chosen in the dock's own menu (hidden icons, Start power): sent with the next frame.
     pending_acts: Vec<Act>,
+    /// When the last tall flyout closed: after a short cooldown `room` shrinks back to 0 to free swapchain memory.
+    room_idle: Option<std::time::Instant>,
 }
 
 fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
@@ -547,13 +504,12 @@ impl Dock {
             preview_press: None,
             preview_stale: false,
             widgets: Widgets::new(Vec::new()),
-            layout_items: vec![Item { instance: "apps-default".into(), widget: "apps".into(), span: Span::Auto }],
+            layout_items: vec![Item { instance: "apps-default".into(), widget: "apps".into(), span: Span::Auto, width: None }],
             room: 0.0,
             max_room: f32::MAX,
             full: 0.0,
             wide: false,
-            grab: None,
-            resize: None,
+            menu_slider: false,
             pull: None,
             wdrag: None,
             adrag: None,
@@ -565,7 +521,9 @@ impl Dock {
             start_list: None,
             placed: 0.0,
             pending_cmd: None,
+            selected_widgets: Vec::new(),
             pending_acts: Vec::new(),
+            room_idle: None,
             fold: None,
             scroll: [0.0; 2],
             views: [None, None],
@@ -653,6 +611,7 @@ impl Dock {
         if lang != self.lang {
             self.lang = lang;
             self.menu = None;
+            self.menu_slider = false;
         }
         self.widgets.side = settings.side();
         self.settings = settings;
@@ -846,12 +805,11 @@ impl Dock {
             || self.preview.as_ref().is_some_and(|pv| pv.contains(p))
             || self.widgets.flyout_rect().is_some_and(|r| inside(r, p))
             || in_capsule(self.pill(), self.radius(), p)
-            || self.bar_handle(p).is_some()
     }
 
     /// A press or a drag holds the mouse whatever is under it.
     pub fn holds_pointer(&self) -> bool {
-        self.sbar.is_some() || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.grab.is_some() || self.resize.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
+        self.sbar.is_some() || self.menu_slider || self.press.is_some() || self.drag.is_some() || self.preview_press.is_some() || self.widgets.input.active.is_some() || self.pull.is_some() || self.wdrag.is_some() || self.adrag.is_some() || self.sdrag.is_some()
     }
 
     /// Something open keeps an auto-hiding dock on screen: a menu, a preview card, a press or a drag.
@@ -893,6 +851,13 @@ impl Dock {
         open.is_some_and(|r| inside(r, p)) || w.items.iter().zip(&w.tiles).any(|(it, r)| it.widget == "shelf" && inside(*r, p))
     }
 
+    pub fn on_phone_link(&self, p: (f32, f32)) -> bool {
+        let p = self.unfold(p);
+        let w = &self.widgets;
+        let open = w.open_index().filter(|&i| w.items[i].widget == "phone-link").and(w.flyout_rect());
+        open.is_some_and(|r| inside(r, p)) || w.items.iter().zip(&w.tiles).any(|(it, r)| it.widget == "phone-link" && inside(*r, p))
+    }
+
     // Use resting positions so opening the gap cannot change its own hit test.
     fn pin_center(&self, slot: &layout::Placed) -> Option<f32> {
         if self.side() {
@@ -905,7 +870,7 @@ impl Dock {
     }
 
     pub fn pin_destination(&self, p: (f32, f32)) -> Option<usize> {
-        if !in_capsule(self.screen_pill(), self.radius(), p) || self.on_shelf(p) {
+        if !in_capsule(self.screen_pill(), self.radius(), p) || self.on_shelf(p) || self.on_phone_link(p) {
             return None;
         }
         // A bar without the apps widget has nowhere to show pins.
@@ -1023,25 +988,13 @@ impl Dock {
         [cx - w / 2.0, pill[1] + 1.0 + self.size.padding - grow / 2.0, w, self.tile() + grow]
     }
 
-    /// The Start button's width (tiles) while the bar is scaled, from `tiles` (`px` wide) at the press: a picture cut
-    /// at the top and bottom keeps its width, hence its zoom, so a thicker button shows more of it. Once whole, the
-    /// button scales with the bar.
-    fn kept_start(&self, tiles: f32, px: f32) -> f32 {
-        let Some(m) = self.media.as_ref().filter(|_| self.settings.start_button_fit != "contain") else { return tiles };
-        let whole = ((self.tile() + self.size.extra - 2.0) * m.w as f32 / m.h.max(1) as f32 + 2.0) / self.tile();
-        if tiles <= whole {
-            return tiles;
-        }
-        (px / self.tile()).max(whole).clamp(1.0, lucent_core::storage::settings::MAX_START_WIDTH as f32)
-    }
-
     /// Height a « cover » picture gives the Start button (`w` wide) out of the room the pulled rim added: never more
     /// than what it takes to show the whole picture.
     fn start_room(&self, w: f32) -> f32 {
-        match &self.media {
+        match self.media {
             // Round: as tall as its tile, or the circle would become an upright pill.
-            Some(m) if !self.side() && !self.settings.start_button_round && self.settings.start_button_fit != "contain" => {
-                let whole = (w - 2.0) * m.h as f32 / m.w.max(1) as f32 + 2.0;
+            Some((mw, mh)) if !self.side() && !self.settings.start_button_round && self.settings.start_button_fit != "contain" => {
+                let whole = (w - 2.0) * mh as f32 / mw.max(1) as f32 + 2.0;
                 (whole - self.tile()).clamp(0.0, self.size.extra)
             }
             _ => 0.0,
@@ -1608,6 +1561,7 @@ impl Dock {
             let w = self.dots.entry(a.id.clone()).or_insert(target);
             moving |= approach(w, target, k, 0.05);
         }
+        self.dots.retain(|id, _| self.apps.iter().any(|a| &a.id == id));
 
         // An app-icon theme's Start button shows that theme's own Lucent capsule (loaded like an app icon).
         let rims = widgets::brand::GLASS_RIMS.iter().filter(|_| is_glass(&self.theme)).map(|id| widgets::brand::capsule_key(id));
@@ -1675,6 +1629,14 @@ impl Dock {
         let mut wf = widgets::Frame { painter: &mut p, acts: Vec::new(), moving: false, wake: None };
         self.widgets.paint(&mut wf, &parts, m, &tiles, self.window, dt);
         let (mut acts, wmoving, wwake) = (wf.acts, wf.moving, wf.wake);
+        // Highlight multi-selected widgets with an accent ring so synchronized width editing is immediately visible.
+        if !self.selected_widgets.is_empty() {
+            for &(k, r) in &tiles {
+                if self.widgets.items.get(k).is_some_and(|it| self.selected_widgets.contains(&it.instance)) {
+                    p.quad(Quad::new(r[0], r[1], r[2], r[3], with_alpha(self.theme.accent, 0.14)).radius(card_radius).border(2.0, self.theme.accent));
+                }
+            }
+        }
         // A widget asked for the glass menu (a hidden icon's right click, Start's power button): opened at the cursor.
         if let Some(req) = acts.iter().position(|a| matches!(a, Act::TrayMenu(..) | Act::PowerMenu)).map(|i| acts.remove(i)) {
             self.open_popup(req, m, s);
@@ -1687,13 +1649,24 @@ impl Dock {
         if let Some(w) = wwake {
             wake = Some(wake.map_or(w, |o: f32| o.min(w)));
         }
-        // A flyout taller than the room above the capsule grows the window, which keeps that room: shrinking it on
-        // every close and growing it again on the next open resized the window (and its swapchain) each time, a
-        // visible hitch on the Windows key.
+        // A flyout taller than the room above the capsule grows the window; once closed, keep the room briefly
+        // (10 s) so rapid Start-menu toggles stay hitch-free, then shrink back to release the oversized swapchain.
         if self.widgets.flyout.is_some() {
+            self.room_idle = None;
             let need = self.widgets.room_needed();
             if need > 0.0 {
                 self.room = (self.room + need).min(self.max_room.max(0.0));
+            }
+        } else if self.room > 0.0 {
+            const ROOM_COOLDOWN: f32 = 10.0;
+            let since = *self.room_idle.get_or_insert_with(std::time::Instant::now);
+            let elapsed = since.elapsed().as_secs_f32();
+            if elapsed >= ROOM_COOLDOWN {
+                self.room = 0.0;
+                self.room_idle = None;
+            } else {
+                let left = (ROOM_COOLDOWN - elapsed).max(0.05);
+                wake = Some(wake.map_or(left, |o: f32| o.min(left)));
             }
         }
         self.widgets.end_frame();
@@ -1783,10 +1756,10 @@ impl Dock {
             base = base.border(1.5, t.accent);
         }
         p.quad(base);
-        if let Some(media) = &self.media {
+        if let Some((mw, mh)) = self.media {
             // Â« cover Â» crops the picture to the button, Â« contain Â» letterboxes it.
             let (bw, bh) = (r[2] - 2.0, r[3] - 2.0);
-            let (iw, ih) = (media.w as f32, media.h as f32);
+            let (iw, ih) = (mw as f32, mh as f32);
             if self.settings.start_button_fit == "contain" {
                 let z = (bw / iw).min(bh / ih);
                 let (w, h) = (iw * z, ih * z);
@@ -2058,6 +2031,37 @@ impl Dock {
                 p.quad(Quad::new(bar[0], bar[1], bar[2], bar[3], tint).radius(1.0));
                 continue;
             }
+            if e.action == Action::WidgetWidth {
+                if let (Some(ctl), Some((_, _, minus, track, plus))) = (menu.width_ctl, menu.width_parts()) {
+                    let val = format!("{} px", ctl.value.round() as i32);
+                    let hy = r[1] + 12.0;
+                    if rtl {
+                        p.text(m, e.label, 11.5, 600, false, r[0] + r[2] - 10.0, hy, true, t.muted);
+                        p.text(m, &val, 11.5, 600, false, r[0] + 10.0, hy, false, t.text);
+                    } else {
+                        p.text(m, e.label, 11.5, 600, false, r[0] + 10.0, hy, false, t.muted);
+                        p.text(m, &val, 11.5, 600, false, r[0] + r[2] - 10.0, hy, true, t.text);
+                    }
+                    let h_minus = menu::inside(minus, self.cursor);
+                    let h_plus = menu::inside(plus, self.cursor);
+                    let h_track = self.menu_slider || menu::inside(track, self.cursor);
+                    p.quad(Quad::new(minus[0], minus[1], minus[2], minus[3], if h_minus { t.card_hover } else { t.track }).radius(6.0));
+                    let mw = m.measure("−", TextStyle { size: 13.0 * p.s, weight: 600, icons: false })[0] / p.s;
+                    p.text(m, "−", 13.0, 600, false, minus[0] + (minus[2] - mw) / 2.0, minus[1] + minus[3] / 2.0, false, t.text);
+                    p.quad(Quad::new(plus[0], plus[1], plus[2], plus[3], if h_plus { t.card_hover } else { t.track }).radius(6.0));
+                    let pw = m.measure("+", TextStyle { size: 13.0 * p.s, weight: 600, icons: false })[0] / p.s;
+                    p.text(m, "+", 13.0, 600, false, plus[0] + (plus[2] - pw) / 2.0, plus[1] + plus[3] / 2.0, false, t.text);
+                    let ty = track[1] + track[3] / 2.0;
+                    p.quad(Quad::new(track[0], ty - 2.0, track[2], 4.0, t.track).radius(2.0));
+                    let frac = ((ctl.value - ctl.min) / (ctl.max - ctl.min).max(1.0)).clamp(0.0, 1.0);
+                    let fw = (track[2] * frac).max(4.0);
+                    p.quad(Quad::new(track[0], ty - 2.0, fw, 4.0, t.accent).radius(2.0));
+                    let kd = if h_track { 13.0 } else { 11.0 };
+                    let kx = (track[0] + track[2] * frac - kd / 2.0).clamp(track[0] - 2.0, track[0] + track[2] - kd + 2.0);
+                    p.quad(Quad::new(kx, ty - kd / 2.0, kd, kd, [1.0, 1.0, 1.0, 0.96]).radius(kd / 2.0).border(1.5, t.accent));
+                }
+                continue;
+            }
             if menu.hover == Some(i) {
                 p.quad(Quad::new(r[0], r[1], r[2], r[3], t.card_hover).radius(menu::RADIUS - menu::ROW_INSET));
             }
@@ -2095,81 +2099,24 @@ impl Dock {
             self.sbar_to(k, p.0 - off);
             return;
         }
+        if self.menu_slider {
+            if let Some((k, track, ctl)) = self.menu.as_ref().and_then(|m| match (m.target.clone(), m.width_parts(), m.width_ctl) {
+                (Target::Widget(k), Some((_, _, _, track, _)), Some(ctl)) => Some((k, track, ctl)),
+                _ => None,
+            }) {
+                let w = slider_width_at(p, track, ctl);
+                let _ = self.apply_widget_width(k, w);
+            }
+            return;
+        }
         if let Some(menu) = &mut self.menu {
-            menu.hover = menu.row_at(p);
+            menu.hover = menu.row_at(p).filter(|&i| menu.entries[i].action != Action::WidgetWidth);
         }
         if let Some(pv) = &mut self.preview {
             pv.hover = pv.item_at(p).map(|(i, _)| i);
         }
         let pill = self.pill();
         let rel = p.0 - (pill[0] + pill[2] / 2.0);
-        if let Some(rz) = &self.resize {
-            // Start edge: its trailing side follows the pointer, one tile = the square button.
-            if let Some(b) = rz.bar {
-                let tiles = rz.tiles;
-                use lucent_core::storage::settings::{MAX_BAR_HEIGHT, MIN_BAR_HEIGHT};
-                let grow = if b.rim {
-                    // A bottom bar's window grows upward: the same screen point sits lower in it by that much.
-                    let shift = if self.top() { 0.0 } else { self.window.1 - b.win_h };
-                    b.sign * (p.1 - shift - b.y)
-                } else {
-                    // The bar stays centred, so its width grows twice the pull: the height follows in proportion.
-                    b.sign * (p.0 - rz.x) * 2.0 * b.h / b.w.max(1.0)
-                };
-                let (scale, extra) = self.settings.size.split_once('/').map_or((self.settings.size.clone(), 0.0), |(a, e)| (a.to_string(), e.parse::<f32>().unwrap_or(0.0)));
-                // The rim only adds room (the content keeps its size); the ends scale everything.
-                let size = if b.rim {
-                    let e = (b.h + grow).clamp(0.0, lucent_core::storage::settings::MAX_BAR_EXTRA as f32).round();
-                    if e > 0.0 { format!("{scale}/{e}") } else { scale }
-                } else {
-                    let h = (b.h + grow).clamp(MIN_BAR_HEIGHT as f32, MAX_BAR_HEIGHT as f32).round();
-                    if extra > 0.0 { format!("{h}/{extra}") } else { format!("{h}") }
-                };
-                if size != self.settings.size {
-                    self.settings.size = size;
-                    self.size = theme::size(&self.settings.size);
-                    self.droplet = Droplet::new(self.size.height);
-                    self.settings.start_button_width = self.kept_start(tiles, b.start) as f64;
-                }
-                return;
-            }
-            let dx = if self.rtl() { rz.x - p.0 } else { p.0 - rz.x };
-            if let Some(k) = rz.widget {
-                let step = widgets::unit(&self.size) + self.size.gap;
-                let span = match (rz.tiles + dx / step).round().clamp(1.0, 3.0) as u8 { 1 => Span::One, 2 => Span::Two, _ => Span::Three };
-                if let Some(it) = self.widgets.items.get_mut(k) {
-                    it.span = span;
-                    let inst = it.instance.clone();
-                    if let Some(li) = self.layout_items.iter_mut().find(|li| li.instance == inst) {
-                        li.span = span;
-                    }
-                }
-                return;
-            }
-            if let Some(id) = &rz.frame {
-                let note = widgets::note_with_ratio(&self.widgets.data, id, rz.tiles + dx / widgets::tile_height(&self.size));
-                self.widgets.data.apply(&format!("note:{id}"), serde_json::Value::String(note));
-                return;
-            }
-            let tiles = (rz.tiles + dx / self.tile()).clamp(1.0, lucent_core::storage::settings::MAX_START_WIDTH as f32);
-            self.settings.start_button_width = ((tiles * 4.0).round() / 4.0) as f64;
-            return;
-        }
-        if let Some(g) = &mut self.grab {
-            // The window follows the offset (main.rs re-places it), and a window-local y moves with it: the pointer's
-            // screen travel is its local travel plus how far the window itself moved since the press.
-            let moved = self.placed - g.win;
-            let dy = p.1 - g.y + if self.settings.top() { moved } else { -moved };
-            if !g.moved && dy.abs() < 6.0 {
-                return;
-            }
-            g.moved = true;
-            let off = if self.settings.top() { g.offset + dy } else { g.offset - dy };
-            self.settings.dock_offset = off.clamp(0.0, (self.max_room + self.room + PAD).max(0.0)).round() as f64;
-            self.menu = None;
-            self.close_preview();
-            return;
-        }
         if self.pull.is_some() {
             let pill = self.pill();
             let away = if self.top() { p.1 - (pill[1] + pill[3]) } else { pill[1] - p.1 };
@@ -2258,7 +2205,19 @@ impl Dock {
             if !menu.contains(p) {
                 // A press outside the menu only closes it.
                 self.menu = None;
+                self.menu_slider = false;
                 self.swallow = true;
+                return;
+            }
+            if button == Button::Left {
+                if let (Target::Widget(k), Some((_, _, _, track, _)), Some(ctl)) = (menu.target.clone(), menu.width_parts(), menu.width_ctl) {
+                    let hit = [track[0] - 4.0, track[1], track[2] + 8.0, track[3]];
+                    if menu::inside(hit, p) {
+                        self.menu_slider = true;
+                        let w = slider_width_at(p, track, ctl);
+                        let _ = self.apply_widget_width(k, w);
+                    }
+                }
             }
             return;
         }
@@ -2269,12 +2228,6 @@ impl Dock {
             self.sbar = Some((k, off));
             self.sbar_to(k, p.0 - off);
             return;
-        }
-        if button == Button::Left {
-            if let Some(rz) = self.bar_handle(p) {
-                self.resize = Some(rz);
-                return;
-            }
         }
         if let Some(hit) = self.preview.as_ref().filter(|pv| preview::inside(pv.rect, p)).map(|pv| pv.item_at(p)) {
             // On the card: an item (or its close button); the card's own padding takes the press and does nothing.
@@ -2294,85 +2247,30 @@ impl Dock {
         }
         self.widgets.input.pointer_down(button, p);
         if in_capsule(self.pill(), self.radius(), p) {
-            let mut key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
+            let key = self.key_at(p).or_else(|| self.separator_at(p).then_some(Key::Separator));
             if button == Button::Left {
-                // Its top and bottom rims grab the bar too: icons and widgets fill the whole height otherwise.
-                let pill = self.pill();
-                if !self.settings.full_bar() && !self.settings.side() && (p.1 < pill[1] + GRAB_RIM || p.1 > pill[1] + pill[3] - GRAB_RIM) {
-                    key = None;
-                    // The widget under the rim must not read this press as its own click.
-                    self.widgets.input.press_at = None;
-                    self.widgets.input.press = None;
-                }
-                if let Some(rz) = self.edge_at(p).filter(|rz| (key.is_some() || rz.bar.is_some()) && !self.settings.side()) {
-                    self.resize = Some(rz);
-                    return;
-                }
-                // The bar's own background (not a full-width taskbar): grab it to move the dock.
-                if key.is_none() && !self.settings.full_bar() {
-                    self.grab = Some(Grab { offset: self.settings.dock_offset as f32, y: p.1, win: self.placed, moved: false });
+                // Ctrl+click on a resizable widget toggles it in the multi-widget width selection without opening its flyout.
+                if !self.settings.lock_widgets && ctrl_held() {
+                    if let Some(Key::Widget(k)) = key {
+                        if self.toggle_widget_select(k) {
+                            self.widgets.input.press_at = None;
+                            self.widgets.input.press = None;
+                            self.swallow = true;
+                            return;
+                        }
+                    }
+                } else if !self.selected_widgets.is_empty() {
+                    self.selected_widgets.clear();
                 }
             }
             self.press = Some(Press { key, at: p, button });
         }
     }
 
-    /// The resize handle under `p`: the trailing side (Â±`EDGE` px) of the Start button, an Image widget (free width)
-    /// or any sized widget (1x1 / 2x1 / 3x1).
-    fn edge_at(&self, p: (f32, f32)) -> Option<Resize> {
-        let near = |r: [f32; 4]| {
-            let edge = if self.rtl() { r[0] } else { r[0] + r[2] };
-            (p.0 - edge).abs() <= EDGE && p.1 >= r[1] && p.1 <= r[1] + r[3]
-        };
-        if let Some(node) = self.layout.get(Node::Start).filter(|_| !self.settings.lock_bar_size) {
-            if near(self.rect_of(&Key::Start, node.w)) {
-                return Some(Resize { tiles: self.settings.start_button_width as f32, x: p.0, frame: None, widget: None, bar: None });
-            }
-        }
-        if self.settings.lock_widgets {
-            return None;
-        }
-        let (k, it) = self.widgets.items.iter().enumerate().find(|(k, it)| {
-            (widgets::FREE_WIDTH.contains(&it.widget.as_str()) || it.span != Span::Auto) && self.widgets.tiles.get(*k).is_some_and(|r| near(*r))
-        })?;
-        Some(if widgets::FREE_WIDTH.contains(&it.widget.as_str()) {
-            let id = format!("{}:{}", it.widget, it.instance);
-            Resize { tiles: widgets::note_ratio(&self.widgets.data, &id), x: p.0, frame: Some(id), widget: None, bar: None }
-        } else {
-            Resize { tiles: it.span.units(), x: p.0, frame: None, widget: Some(k), bar: None }
-        })
-    }
-
-    /// A handle that resizes the whole bar: either end or the inner rim of the resting capsule (the bulge and the
-    /// magnified icons move the drawn one, so the resting shape is used, with a generous band on both sides).
-    fn bar_handle(&self, p: (f32, f32)) -> Option<Resize> {
-        if self.settings.side() || self.settings.full_bar() || self.settings.lock_bar_size {
-            return None;
-        }
-        let r = self.target_pill();
-        let (x0, x1, y0, y1) = (r[0], r[0] + r[2], r[1], r[1] + r[3]);
-        let d = |sign: f32, rim: bool| Some(Resize { tiles: self.settings.start_button_width as f32, x: p.0, frame: None, widget: None, bar: Some(BarDrag { start: self.settings.start_button_width as f32 * self.tile(), h: if rim { self.size.extra } else { self.size.height - self.size.extra }, w: r[2], sign, rim, y: p.1, win_h: self.window.1 }) });
-        if p.1 >= y0 - BAR_END && p.1 <= y1 + BAR_END {
-            // Mostly outside the end: a press on the icon at the very end still clicks it.
-            if p.0 >= x0 - BAR_END && p.0 <= x0 + BAR_IN {
-                return d(-1.0, false);
-            }
-            if p.0 >= x1 - BAR_IN && p.0 <= x1 + BAR_END {
-                return d(1.0, false);
-            }
-        }
-        // The inner rim: the top edge of a bottom bar, the bottom edge of a top one.
-        let rim = if self.top() { y1 } else { y0 };
-        let out = if self.top() { p.1 - rim } else { rim - p.1 };
-        if p.0 > x0 + BAR_IN && p.0 < x1 - BAR_IN && out <= BAR_RIM && out >= -BAR_IN / 2.0 {
-            return d(if self.top() { 1.0 } else { -1.0 }, true);
-        }
-        None
-    }
-
-    /// The pointer shows a resize cursor: over a handle, or while one is dragged.
+    /// Drag-resize handles on the dock, Start button, and widget edges are disabled (bar size and edge offset live in
+    /// Settings; widget sizing lives in the right-click context menu), so resize arrows never appear.
     pub fn resize_cursor(&self) -> bool {
-        self.resize.is_some() || (self.press.is_none() && self.menu.is_none() && (self.bar_handle(self.cursor).is_some() || self.edge_at(self.cursor).is_some()))
+        false
     }
 
     /// A pulled widget past `PULL_OUT` leaves the bar at once: its floating window takes over and follows the pointer
@@ -2445,31 +2343,14 @@ impl Dock {
             let at = (r[0] + p.0 - pl.at.0, r[1] + p.1 - pl.at.1);
             return if item.span == Span::Auto { removed } else { Some(Command::FloatWidget(item, at)) };
         }
-        if let Some(rz) = self.resize.take() {
-            self.press = None;
-            if let Some(k) = rz.widget {
-                let it = self.widgets.items.get(k)?;
-                return (it.span.units() != rz.tiles).then(|| Command::SetSpan(it.instance.clone(), it.span));
+        if std::mem::take(&mut self.menu_slider) {
+            if let Some((k, ctl)) = self.menu.as_ref().and_then(|m| match (m.target.clone(), m.width_ctl) {
+                (Target::Widget(k), Some(ctl)) => Some((k, ctl)),
+                _ => None,
+            }) {
+                return self.apply_widget_width(k, ctl.value);
             }
-            if let Some(id) = rz.frame {
-                let note = self.widgets.data.get(&format!("note:{id}")).as_str().unwrap_or_default().to_string();
-                return Some(Command::SaveNote(id, note));
-            }
-            return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
-        }
-        if let Some(g) = self.grab.take() {
-            if g.moved {
-                self.press = None;
-                // Dropped past the middle of the screen: it snaps to the other edge, as far from it as it was from the
-                // middle (Lucent's Â« faire glisser le dock verticalement pour l'ancrer en haut ou en bas Â»).
-                let span = self.max_room + self.room + self.window_height() - self.room;
-                let off = self.settings.dock_offset as f32;
-                if off + self.size.height / 2.0 > span / 2.0 {
-                    self.settings.position = if self.top() { "bottom" } else { "top" }.into();
-                    self.settings.dock_offset = (span - off - self.size.height - 2.0 * PAD).clamp(0.0, lucent_core::storage::settings::MAX_DOCK_OFFSET as f32) as f64;
-                }
-                return Some(Command::Apply(NewSettings(Box::new(self.settings.clone()))));
-            }
+            return None;
         }
         if let Some((i, close)) = self.preview_press.take() {
             let pv = self.preview.as_mut()?;
@@ -2491,8 +2372,22 @@ impl Dock {
         }
         if let Some(menu) = &self.menu {
             if menu.contains(p) {
+                if let (Target::Widget(k), Some((_, row_r, minus, _, plus)), Some(ctl)) = (menu.target.clone(), menu.width_parts(), menu.width_ctl) {
+                    if menu::inside(row_r, p) {
+                        if button == Button::Left && menu::inside(minus, p) {
+                            return self.apply_widget_width(k, ctl.value - WIDTH_STEP);
+                        }
+                        if button == Button::Left && menu::inside(plus, p) {
+                            return self.apply_widget_width(k, ctl.value + WIDTH_STEP);
+                        }
+                        return None;
+                    }
+                }
                 let row = menu.row_at(p)?;
                 let (target, action) = (menu.target.clone(), menu.entries[row].action);
+                if action == Action::WidgetWidth {
+                    return None;
+                }
                 // First click on Â« DÃ©sinstaller Â»: the row asks for confirmation and the menu stays open.
                 if action == menu::Action::Uninstall {
                     let name = match &target {
@@ -2569,13 +2464,14 @@ impl Dock {
         self.adrag = None;
         self.sdrag = None;
         self.sbar = None;
-        self.grab = None;
-        self.resize = None;
+        self.menu_slider = false;
         let had = self.preview.is_some();
+        let had_sel = !self.selected_widgets.is_empty();
+        self.selected_widgets.clear();
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
-        self.menu.take().is_some() || had || flyout
+        self.menu.take().is_some() || had || had_sel || flyout
     }
 
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
@@ -2681,7 +2577,20 @@ impl Dock {
             (None, Some(Key::Widget(k))) => {
                 let name = self.widgets.items.get(*k).map_or("", |it| crate::picker::widget_name(self.lang, &it.widget));
                 let frame = self.widgets.items.get(*k).filter(|it| it.widget == "media-frame").map(|it| widgets::frame_file(&self.widgets.data, &it.instance).is_some());
-                (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets))
+                let state = self.widgets.items.get(*k).map(|it| menu::WidgetMenuState {
+                    resizable: is_resizable_widget(it),
+                    custom_width: it.width.is_some(),
+                    selected: self.selected_widgets.contains(&it.instance),
+                    selected_count: self.selected_widgets.len(),
+                    sizes: crate::picker::def(&it.widget).map_or(&[][..], |d| d.sizes),
+                    current_size: match it.span {
+                        Span::One => "1x1",
+                        Span::Two => "2x1",
+                        Span::Three => "3x1",
+                        Span::Auto => "auto",
+                    },
+                }).unwrap_or_default();
+                (Target::Widget(*k), menu::widget_entries(self.lang, menu::intern(i18n::ui_fill(self.lang, "menu.removeWidget", &[("name", name)])), frame, self.settings.lock_widgets, state))
             }
             (None, Some(Key::Start)) => {
                 let mut e = menu::start_entries(self.lang, self.settings.start_button_image_path.is_some());
@@ -2700,11 +2609,180 @@ impl Dock {
         }
         let style = TextStyle { size: MENU_FONT * s, weight: 400, icons: false };
         let label_w = entries.iter().map(|e| m.measure(e.label, style)[0] / s).fold(0.0, f32::max);
-        self.menu = Some(Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top()));
+        let width_ctl = match &target {
+            Target::Widget(k) if !self.settings.lock_widgets => self.widgets.items.get(*k).filter(|it| is_resizable_widget(it)).map(|it| {
+                let (min, max) = self.widget_width_bounds();
+                let value = self
+                    .widgets
+                    .tiles
+                    .get(*k)
+                    .map(|r| r[2])
+                    .filter(|&w| w >= 40.0)
+                    .or(it.width)
+                    .unwrap_or_else(|| widgets::span_width(&self.size, it.span))
+                    .clamp(min, max)
+                    .round();
+                let count = if self.selected_widgets.len() >= 2 && self.selected_widgets.contains(&it.instance) {
+                    self.selected_widgets.len()
+                } else {
+                    1
+                };
+                menu::WidthControl { min, max, value, count }
+            }),
+            _ => None,
+        };
+        let mut built = Menu::placed(target, entries, label_w, at, self.window, self.rtl(), self.top());
+        built.width_ctl = width_ctl;
+        self.menu_slider = false;
+        self.menu = Some(built);
+    }
+
+    fn widget_width_bounds(&self) -> (f32, f32) {
+        let min_w = (widgets::tile_height(&self.size) + 8.0).max(44.0);
+        let max_w = widgets::span_width(&self.size, Span::Three) + widgets::unit(&self.size);
+        (min_w, max_w)
+    }
+
+    /// Sets custom pixel width on widget `k` (and all multi-selected widgets if `k` is in the selection).
+    fn apply_widget_width(&mut self, k: usize, w: f32) -> Option<Command> {
+        let (min_w, max_w) = self.widget_width_bounds();
+        let w = w.clamp(min_w, max_w).round();
+        let span = self.span_for_width(w);
+        let inst = self.widgets.items.get(k)?.instance.clone();
+        let targets: Vec<String> = if self.selected_widgets.len() >= 2 && self.selected_widgets.contains(&inst) {
+            self.selected_widgets.clone()
+        } else {
+            vec![inst]
+        };
+        let mut updates = Vec::with_capacity(targets.len());
+        for id in targets {
+            if let Some(it) = self.widgets.items.iter_mut().find(|it| it.instance == id) {
+                it.span = span;
+                it.width = Some(w);
+            }
+            if let Some(li) = self.layout_items.iter_mut().find(|li| li.instance == id) {
+                li.span = span;
+                li.width = Some(w);
+            }
+            updates.push((id, span, Some(w)));
+        }
+        if let Some(m) = self.menu.as_mut() {
+            if let Some(ctl) = m.width_ctl.as_mut() {
+                ctl.value = w;
+            }
+            for e in &mut m.entries {
+                if matches!(e.action, Action::WidgetSpan1 | Action::WidgetSpan2 | Action::WidgetSpan3) {
+                    e.icon = ' ';
+                }
+            }
+        }
+        (!updates.is_empty()).then_some(Command::SetWidths(updates))
     }
 
     /// Take widget `k` off the bar: its drop melts out of the capsule while the slot closes, then main.rs drops it
     /// from the stored layout (`Command::RemoveWidget`).
+    fn toggle_widget_select(&mut self, k: usize) -> bool {
+        let Some(it) = self.widgets.items.get(k) else { return false };
+        if !is_resizable_widget(it) {
+            return false;
+        }
+        let inst = it.instance.clone();
+        if let Some(pos) = self.selected_widgets.iter().position(|s| s == &inst) {
+            self.selected_widgets.remove(pos);
+        } else {
+            self.selected_widgets.push(inst);
+        }
+        true
+    }
+
+    fn span_for_width(&self, w: f32) -> Span {
+        let step = widgets::unit(&self.size) + self.size.gap;
+        match ((w + self.size.gap) / step).round().clamp(1.0, 3.0) as u8 {
+            1 => Span::One,
+            2 => Span::Two,
+            _ => Span::Three,
+        }
+    }
+
+    /// Sets every selected widget to the exact current width of widget `k`.
+    fn equalize_selected_to(&mut self, k: usize) -> Option<Command> {
+        let ref_item = self.widgets.items.get(k)?;
+        let w = self
+            .widgets
+            .tiles
+            .get(k)
+            .map(|r| r[2])
+            .filter(|&w| w >= 40.0)
+            .or(ref_item.width)
+            .unwrap_or_else(|| widgets::span_width(&self.size, ref_item.span))
+            .round();
+        let span = self.span_for_width(w);
+        let targets = self.selected_widgets.clone();
+        if targets.len() < 2 {
+            return None;
+        }
+        let mut updates = Vec::with_capacity(targets.len());
+        for inst in targets {
+            if let Some(it) = self.widgets.items.iter_mut().find(|it| it.instance == inst) {
+                it.span = span;
+                it.width = Some(w);
+            }
+            if let Some(li) = self.layout_items.iter_mut().find(|li| li.instance == inst) {
+                li.span = span;
+                li.width = Some(w);
+            }
+            updates.push((inst, span, Some(w)));
+        }
+        Some(Command::SetWidths(updates))
+    }
+
+    /// Sets the span (1×1 / 2×1 / 3×1) of widget `k` (and any other multi-selected widgets) via right-click menu.
+    fn set_widget_span(&mut self, k: usize, span: Span) -> Option<Command> {
+        let inst = self.widgets.items.get(k)?.instance.clone();
+        let targets: Vec<String> = if self.selected_widgets.len() >= 2 && self.selected_widgets.contains(&inst) {
+            self.selected_widgets.clone()
+        } else {
+            vec![inst]
+        };
+        let mut updates = Vec::new();
+        for id in targets {
+            if let Some(it) = self.widgets.items.iter_mut().find(|it| it.instance == id) {
+                it.span = span;
+                it.width = None;
+            }
+            if let Some(li) = self.layout_items.iter_mut().find(|li| li.instance == id) {
+                li.span = span;
+                li.width = None;
+            }
+            updates.push((id, span, None));
+        }
+        (!updates.is_empty()).then_some(Command::SetWidths(updates))
+    }
+
+    /// Resets the custom width of all selected widgets (if `k` is in a multi-selection) or just widget `k`.
+    fn reset_widget_widths(&mut self, k: usize) -> Option<Command> {
+        let inst = self.widgets.items.get(k)?.instance.clone();
+        let targets: Vec<String> = if self.selected_widgets.len() >= 2 && self.selected_widgets.contains(&inst) {
+            self.selected_widgets.clone()
+        } else {
+            vec![inst]
+        };
+        let mut updates = Vec::new();
+        for id in targets {
+            let mut span = Span::One;
+            if let Some(it) = self.widgets.items.iter_mut().find(|it| it.instance == id) {
+                it.width = None;
+                span = it.span;
+            }
+            if let Some(li) = self.layout_items.iter_mut().find(|li| li.instance == id) {
+                li.width = None;
+                span = li.span;
+            }
+            updates.push((id, span, None));
+        }
+        (!updates.is_empty()).then_some(Command::SetWidths(updates))
+    }
+
     fn remove_widget(&mut self, k: usize) -> Option<Command> {
         let item = self.widgets.items.get(k)?.clone();
         let pill = self.pill();
@@ -2840,7 +2918,25 @@ impl Dock {
         if let Target::Widget(k) = &target {
             let inst = self.widgets.items.get(*k).map(|it| it.instance.clone());
             match action {
-                Action::RemoveWidget => return self.remove_widget(*k),
+                Action::RemoveWidget => {
+                    if let Some(id) = &inst {
+                        self.selected_widgets.retain(|s| s != id);
+                    }
+                    return self.remove_widget(*k);
+                }
+                Action::ToggleWidgetSelect => {
+                    self.toggle_widget_select(*k);
+                    return None;
+                }
+                Action::ClearWidgetSelection => {
+                    self.selected_widgets.clear();
+                    return None;
+                }
+                Action::EqualizeWidgetWidths => return self.equalize_selected_to(*k),
+                Action::ResetWidgetWidth => return self.reset_widget_widths(*k),
+                Action::WidgetSpan1 => return self.set_widget_span(*k, Span::One),
+                Action::WidgetSpan2 => return self.set_widget_span(*k, Span::Two),
+                Action::WidgetSpan3 => return self.set_widget_span(*k, Span::Three),
                 Action::FramePicture => return inst.map(Command::PickFramePicture),
                 Action::FloatPicture => return inst.and_then(|i| widgets::frame_file(&self.widgets.data, &i)).map(Command::FloatPicture),
                 _ => {}
@@ -3102,7 +3198,7 @@ mod tests {
     #[test]
     fn weather_follows_the_dock_palette_when_switching_themes() {
         let mut d = dock(Lang::En);
-        d.set_layout(vec![Item { instance: "weather".into(), widget: "weather".into(), span: Span::Two }]);
+        d.set_layout(vec![Item { instance: "weather".into(), widget: "weather".into(), span: Span::Two, width: None }]);
         d.widgets.data.apply("provider:update", serde_json::json!({
             "id": "weather", "status": "ok", "data": {"current": 23, "city": "Oslo", "isDay": true}
         }));
@@ -3149,10 +3245,10 @@ mod tests {
         assert_eq!(h(&d), tile, "no picture: the button keeps its size");
         // 100 px wide inside: a square picture wants 102 px of height, a 2:1 one 52, a 10:1 one fits already.
         for (w, ph, want) in [(100, 100, tile + 20.0), (200, 100, 52.0), (1000, 100, tile)] {
-            d.media = Some(Media { w, h: ph, frames: Vec::new() });
+            d.media = Some((w, ph));
             assert_eq!(h(&d), want);
         }
-        d.media = Some(Media { w: 100, h: 100, frames: Vec::new() });
+        d.media = Some((100, 100));
         d.settings.start_button_fit = "contain".into();
         assert_eq!(h(&d), tile);
     }
@@ -3169,28 +3265,43 @@ mod tests {
                 d.pointer_move((at.0 + to.0, at.1 + to.1));
                 assert_eq!(d.wdrag.is_some() || d.pull.is_some(), !locked, "{to:?}");
             }
-            let menu = menu::widget_entries(Lang::En, "Remove Clock", None, locked);
+            let menu = menu::widget_entries(Lang::En, "Remove Clock", None, locked, menu::WidgetMenuState::default());
             assert_eq!(menu.iter().any(|e| e.action == Action::RemoveWidget), !locked);
         }
     }
 
     #[test]
-    fn pulling_the_bars_end_shows_more_of_a_cropped_start_picture() {
-        let mut d = dock(Lang::En);
-        d.media = Some(Media { w: 200, h: 100, frames: Vec::new() });
-        d.settings.start_button_width = 10.0;
+    fn dock_edges_rim_and_background_never_resize_bar_or_change_offset() {
+        let mut d = dock(Lang::Ru);
         d.frame(1.0 / 60.0, &mut Fixed, 1.0);
-        let (px, tile, r) = (10.0 * d.tile(), d.tile(), d.target_pill());
-        let at = (r[0] + r[2], r[1] + r[3] / 2.0);
-        d.pointer_move(at);
-        d.pointer_down(Button::Left, at);
-        d.pointer_move((at.0 + 120.0, at.1));
-        assert!(d.tile() > tile, "the bar grew");
-        assert!((d.settings.start_button_width as f32 * d.tile() - px).abs() < 0.1, "same width, so same zoom");
-        // A picture already whole scales with the bar; a cut one never gets narrower than its whole self.
-        assert_eq!(d.kept_start(1.5, 54.0), 1.5);
-        d.size = theme::size("96");
-        assert!((d.kept_start(3.0, 60.0) * d.tile() - ((d.tile() - 2.0) * 2.0 + 2.0)).abs() < 0.1);
+        let orig_size = d.settings.size.clone();
+        let orig_offset = d.settings.dock_offset;
+        let orig_start = d.settings.start_button_width;
+        let r = d.target_pill();
+        let start = d.rect_of(&Key::Start, layout::start_tile(&d.size));
+
+        // Ends, top rim, bottom rim, and Start trailing edge must never show resize arrows or alter bar size / offset.
+        for pt in [
+            (r[0], r[1] + r[3] / 2.0),
+            (r[0] + r[2], r[1] + r[3] / 2.0),
+            (r[0] + r[2] / 2.0, r[1]),
+            (r[0] + r[2] / 2.0, r[1] + r[3]),
+            (start[0] + start[2], start[1] + start[3] / 2.0),
+        ] {
+            d.pointer_move(pt);
+            assert!(!d.resize_cursor(), "resize cursor must never appear at {pt:?}");
+            d.pointer_down(Button::Left, pt);
+            d.pointer_move((pt.0 + 120.0, pt.1 - 80.0));
+            let cmd = d.pointer_up(Button::Left, (pt.0 + 120.0, pt.1 - 80.0), &mut Fixed, 1.0);
+            if let Some(Command::Apply(NewSettings(s))) = cmd {
+                assert_eq!(s.size, orig_size);
+                assert_eq!(s.dock_offset, orig_offset);
+                assert_eq!(s.start_button_width, orig_start);
+            }
+            assert_eq!(d.settings.size, orig_size);
+            assert_eq!(d.settings.dock_offset, orig_offset);
+            assert_eq!(d.settings.start_button_width, orig_start);
+        }
     }
 
     #[test]
@@ -3248,7 +3359,7 @@ mod tests {
     fn explorer_pin_works_on_an_empty_strip_and_leaves_the_shelf_alone() {
         let mut d = dock(Lang::En);
         d.set_apps(vec![]);
-        let item = |widget: &str| Item { instance: widget.into(), widget: widget.into(), span: Span::One };
+        let item = |widget: &str| Item { instance: widget.into(), widget: widget.into(), span: Span::One, width: None };
         d.set_layout(vec![item("apps"), item("shelf")]);
         d.frame(1.0, &mut Fixed, 1.0);
         let center = |[x, y, w, h]: [f32; 4]| (x + w / 2.0, y + h / 2.0);
@@ -3405,6 +3516,127 @@ mod tests {
             assert!(frames < 120, "settles");
         }
     }
+
+    #[test]
+    fn multi_selected_widgets_equalize_and_reset_widths() {
+        let mut d = dock(Lang::Ru);
+        d.set_layout(vec![
+            Item { instance: "clk-1".into(), widget: "clock".into(), span: Span::One, width: Some(124.0) },
+            Item { instance: "kb-1".into(), widget: "keyboard".into(), span: Span::One, width: None },
+            Item { instance: "dev-1".into(), widget: "device-battery".into(), span: Span::Two, width: None },
+        ]);
+        d.frame(1.0 / 60.0, &mut Fixed, 1.0);
+        assert!(d.toggle_widget_select(0));
+        assert!(d.toggle_widget_select(1));
+        assert!(d.toggle_widget_select(2));
+        assert_eq!(d.selected_widgets.len(), 3);
+
+        // Equalize all three selected widgets to clk-1's 124 px width.
+        let Some(Command::SetWidths(updates)) = d.equalize_selected_to(0) else {
+            panic!("expected SetWidths");
+        };
+        assert_eq!(updates.len(), 3);
+        assert!(updates.iter().all(|(_, _, w)| *w == Some(124.0)));
+        assert!(d.widgets.items.iter().take(3).all(|it| it.width == Some(124.0)));
+
+        // Reset all selected widths in one action.
+        let Some(Command::SetWidths(resets)) = d.reset_widget_widths(1) else {
+            panic!("expected SetWidths on reset");
+        };
+        assert_eq!(resets.len(), 3);
+        assert!(resets.iter().all(|(_, _, w)| w.is_none()));
+        assert!(d.widgets.items.iter().take(3).all(|it| it.width.is_none()));
+    }
+
+    #[test]
+    fn widget_context_menu_adjusts_width_with_buttons_slider_and_selection() {
+        let mut d = dock(Lang::Ru);
+        d.set_layout(vec![
+            Item { instance: "clk-1".into(), widget: "clock".into(), span: Span::One, width: None },
+            Item { instance: "kb-1".into(), widget: "keyboard".into(), span: Span::One, width: None },
+            Item { instance: "apps-1".into(), widget: "apps".into(), span: Span::Auto, width: None },
+        ]);
+        d.frame(1.0, &mut Fixed, 1.0);
+        let tile = d.widgets.tiles[0];
+        let right_edge = (tile[0] + tile[2] - 1.0, tile[1] + tile[3] / 2.0);
+        d.pointer_move(right_edge);
+        assert!(!d.resize_cursor(), "widget right edge must not show resize cursor");
+
+        // Open right-click menu on clk-1 and adjust width via + button (menu stays open).
+        let mid = (tile[0] + tile[2] / 2.0, tile[1] + tile[3] / 2.0);
+        click(&mut d, Button::Right, mid);
+        let m = d.menu.clone().expect("widget context menu");
+        let ctl = m.width_ctl.expect("width slider control");
+        let (_, _, minus, track, plus) = m.width_parts().expect("width row parts");
+        let cmd = click(&mut d, Button::Left, (plus[0] + plus[2] / 2.0, plus[1] + plus[3] / 2.0));
+        assert!(d.menu.is_some(), "clicking + keeps context menu open");
+        let expected_plus = (ctl.value + WIDTH_STEP).round();
+        assert_eq!(d.widgets.items[0].width, Some(expected_plus));
+        assert!(matches!(cmd, Some(Command::SetWidths(ref v)) if v.len() == 1 && v[0].2 == Some(expected_plus)));
+
+        // Click - button to step back down.
+        let _ = click(&mut d, Button::Left, (minus[0] + minus[2] / 2.0, minus[1] + minus[3] / 2.0));
+        assert_eq!(d.widgets.items[0].width, Some(ctl.value));
+
+        // Drag slider to the right end of the track.
+        let drag_start = (track[0] + track[2] * 0.5, track[1] + track[3] / 2.0);
+        let drag_end = (track[0] + track[2], track[1] + track[3] / 2.0);
+        d.pointer_down(Button::Left, drag_start);
+        assert!(d.menu_slider);
+        d.pointer_move(drag_end);
+        let cmd = d.pointer_up(Button::Left, drag_end, &mut Fixed, 1.0);
+        assert!(!d.menu_slider);
+        assert!(d.menu.is_some(), "releasing slider keeps context menu open");
+        assert_eq!(d.widgets.items[0].width, Some(ctl.max.round()));
+        assert!(matches!(cmd, Some(Command::SetWidths(ref v)) if v[0].2 == Some(ctl.max.round())));
+
+        // Span choice (2×1) still works and closes the menu.
+        let m2 = d.menu.clone().expect("menu still open");
+        let idx = m2.entries.iter().position(|e| e.action == Action::WidgetSpan2).expect("2x1 menu item");
+        let row = m2.rows[idx];
+        assert_eq!(
+            click(&mut d, Button::Left, (row[0] + 10.0, row[1] + 10.0)),
+            Some(Command::SetWidths(vec![("clk-1".into(), Span::Two, None)]))
+        );
+        assert_eq!(d.widgets.items[0].span, Span::Two);
+        assert_eq!(d.widgets.items[0].width, None);
+
+        // Multi-select clk-1 and kb-1: width slider adjusts BOTH widgets simultaneously!
+        assert!(d.toggle_widget_select(0));
+        assert!(d.toggle_widget_select(1));
+        d.frame(1.0, &mut Fixed, 1.0);
+        let kb_tile = d.widgets.tiles[1];
+        click(&mut d, Button::Right, (kb_tile[0] + kb_tile[2] / 2.0, kb_tile[1] + kb_tile[3] / 2.0));
+        let m3 = d.menu.clone().expect("multi-select menu");
+        assert_eq!(m3.width_ctl.unwrap().count, 2);
+        let (_, _, _, _, plus3) = m3.width_parts().expect("width parts");
+        let multi_cmd = click(&mut d, Button::Left, (plus3[0] + plus3[2] / 2.0, plus3[1] + plus3[3] / 2.0));
+        let w_both = d.widgets.items[0].width;
+        assert_eq!(d.widgets.items[1].width, w_both);
+        assert!(matches!(multi_cmd, Some(Command::SetWidths(ref v)) if v.len() == 2));
+    }
+}
+
+fn slider_width_at(p: (f32, f32), track: [f32; 4], ctl: menu::WidthControl) -> f32 {
+    let frac = ((p.0 - track[0]) / track[2].max(1.0)).clamp(0.0, 1.0);
+    (ctl.min + frac * (ctl.max - ctl.min)).round()
+}
+
+/// Whether the Control key is currently held down (works even while the no-activate dock is unfocused).
+fn ctrl_held() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+        (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+fn is_resizable_widget(it: &Item) -> bool {
+    it.span != Span::Auto && !widgets::FREE_WIDTH.contains(&it.widget.as_str())
 }
 
 /// Strip 0 = the app icons, 1 = the widgets (`fit_layout`).

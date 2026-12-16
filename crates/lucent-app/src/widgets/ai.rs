@@ -27,6 +27,7 @@ pub fn provider(id: &str) -> Option<(&'static str, &'static str)> {
         "claude" => ("claude", "Claude"),
         "chatgpt" => ("chatgpt", "ChatGPT"),
         "gemini" => ("gemini", "Gemini"),
+        "antigravity" => ("antigravity", "Antigravity"),
         "grok" => ("grok", "Grok"),
         "deepseek" => ("deepseek", "DeepSeek"),
         "glm" => ("glm", "GLM"),

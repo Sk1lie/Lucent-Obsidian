@@ -51,7 +51,7 @@ pub fn to_json(list: &[Saved]) -> String {
 
 /// Card size for `item` at the dock's `size`, CSS px.
 pub fn card(item: &Item, size: &Size) -> (f32, f32) {
-    (widgets::span_width(size, item.span), widgets::tile_height(size))
+    (item.width.unwrap_or_else(|| widgets::span_width(size, item.span)), widgets::tile_height(size))
 }
 
 pub enum Out {
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn the_saved_list_round_trips_and_drops_unknown_widgets() {
-        let list = vec![Saved { item: Item { instance: "cpu-1".into(), widget: "cpu".into(), span: Span::One }, pos: (-300, 40) }];
+        let list = vec![Saved { item: Item { instance: "cpu-1".into(), widget: "cpu".into(), span: Span::One, width: None }, pos: (-300, 40) }];
         assert_eq!(parse(&to_json(&list)), list);
         assert!(parse(r#"[{"x":1,"y":2,"item":[{"instanceId":"a","widgetId":"nope","span":"1x1"}]}]"#).is_empty());
         assert!(parse("garbage").is_empty());

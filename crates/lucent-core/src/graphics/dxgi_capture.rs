@@ -226,6 +226,11 @@ pub fn set_rect(rect: RECT) {
 pub fn set_paused(paused: bool) {
     if PAUSED.swap(paused, Ordering::SeqCst) != paused {
         FORCE_FULL.store(true, Ordering::SeqCst);
+        if paused && !SNAPSHOT.load(Ordering::SeqCst) {
+            let mut frame = LATEST.lock();
+            frame.seq = 0;
+            frame.bgra = Vec::new();
+        }
         // Snapshot mode keeps its still across a hide / reveal (same place, same picture).
         if !paused && !SNAP_DONE.load(Ordering::SeqCst) {
             rearm_snapshot();
@@ -391,6 +396,13 @@ fn extra_loop(label: String, slot: Arc<ExtraSlot>) {
         }
         if !active {
             capture = None;
+            {
+                let mut frame = slot.frame.lock();
+                if !frame.bgra.is_empty() {
+                    frame.seq = 0;
+                    frame.bgra = Vec::new();
+                }
+            }
             slot.force.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(250));
             continue;
@@ -791,8 +803,12 @@ impl Capture {
                 self.context.Unmap(&staging, 0);
                 return Ok(None);
             }
-            // No-op (no allocation) unless the dock rect changed size.
-            frame.bgra.resize(row_bytes * h as usize, 0);
+            // No-op (no allocation) unless the dock rect changed size; shrink if capacity is way oversized.
+            let needed = row_bytes * h as usize;
+            frame.bgra.resize(needed, 0);
+            if frame.bgra.capacity() > needed.saturating_mul(2).max(256 * 1024) {
+                frame.bgra.shrink_to(needed);
+            }
             for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
                 out.copy_from_slice(row(y));
             }
@@ -963,6 +979,11 @@ pub fn start(sink: Sink) {
                 });
                 // Settings: exactly its own rect (clamped to this output).
                 let panel_region = panel.and_then(|rect| cap.local_rect(&rect).map(|local| (local, rect)));
+                if panel_region.is_none() && (cap.staging[1].is_some() || !cap.scratch.is_empty()) {
+                    // Release Settings/Start staging texture (~3–8 MB) and scratch Vec when panel is closed.
+                    cap.staging[1] = None;
+                    cap.scratch = Vec::new();
+                }
                 if dock_region.is_none() {
                     // Not read meanwhile (Settings alone keeps the duplication): the dock frame may go stale.
                     cap.dock_read = None;

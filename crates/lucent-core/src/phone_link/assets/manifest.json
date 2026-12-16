@@ -1,0 +1,8 @@
+{
+  "name": "Lucent Phone Link",
+  "short_name": "Lucent Link",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0c10",
+  "theme_color": "#0a84ff"
+}

@@ -23,6 +23,10 @@ const NODE_COD: &str = "{2BD67D8B-8BEB-48D5-87E0-6CDA3428040A} 10";
 const COD_MAJOR: &str = "System.Devices.Aep.Bluetooth.Cod.Major";
 /// `DEVPKEY_Bluetooth_Battery` (a byte, 0..100): set by Windows on the device or one of its service nodes.
 const NODE_BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
+/// Timestamp (FILETIME / WinRT `DateTime`) of the last `DEVPKEY_Bluetooth_Battery` update.
+const NODE_BATTERY_UPDATED: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 7";
+/// How long a sleeping BLE HID peripheral (e.g. a mouse that drops its link after ~15 s idle) stays visible in the battery widget.
+const BLE_SLEEP_GRACE_SECS: i64 = 30 * 60;
 /// Every Bluetooth node, service children included (Classic hands-free, LE GATT): where the battery lives.
 const ALL_BT_AQS: &str = r#"System.Devices.DeviceInstanceId:~<"BTH""#;
 const LE_CATEGORY: &str = "System.Devices.Aep.Bluetooth.Le.Appearance.Category";
@@ -75,6 +79,8 @@ pub fn kind_of(cod_major: Option<u16>, le_category: Option<u16>, name: &str) -> 
         (_, Some(33..=37)) => "audio",
         _ if named(&["buds", "airpods", "headphone", "headset", "casque", "speaker", "enceinte", "earbuds", "wh-", "wf-"]) => "audio",
         _ if named(&["controller", "gamepad", "manette", "xbox", "dualsense"]) => "controller",
+        _ if named(&["mouse", "souris"]) => "mouse",
+        _ if named(&["keyboard", "clavier"]) => "keyboard",
         _ => "other",
     }
 }
@@ -82,6 +88,17 @@ pub fn kind_of(cod_major: Option<u16>, le_category: Option<u16>, name: &str) -> 
 fn prop<T: windows::core::RuntimeType + 'static>(map: &IMapView<HSTRING, IInspectable>, key: &str) -> Option<T> {
     let value = map.Lookup(&HSTRING::from(key)).ok()?;
     value.cast::<IReference<T>>().ok()?.Value().ok()
+}
+
+/// True when a WinRT `DateTime` (100 ns ticks since 1601-01-01 UTC) falls within `grace_secs` of `now_unix_secs`.
+fn is_recent_winrt_time(universal_time: i64, now_unix_secs: i64, grace_secs: i64) -> bool {
+    let unix_secs = (universal_time - 116_444_736_000_000_000) / 10_000_000;
+    let age = now_unix_secs - unix_secs;
+    age >= -60 && age <= grace_secs
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 fn keys(keys: &[&str]) -> IIterable<HSTRING> {
@@ -109,22 +126,42 @@ pub(crate) fn with_com<T>(f: impl FnOnce() -> windows::core::Result<T>) -> Resul
 
 /// Paired devices, from their device nodes (milliseconds, radio on or off).
 pub fn devices() -> Result<Vec<BtDevice>, String> {
+    devices_inner(false)
+}
+
+fn devices_inner(include_sleeping_ble_with_battery: bool) -> Result<Vec<BtDevice>, String> {
+    use windows::Foundation::DateTime;
     with_com(|| {
-        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(PAIRED_AQS), &keys(&[NODE_CONNECTED, NODE_COD]), DeviceInformationKind::Device)?.join()?;
+        let found = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &HSTRING::from(PAIRED_AQS),
+            &keys(&[NODE_CONNECTED, NODE_COD, NODE_BATTERY, NODE_BATTERY_UPDATED]),
+            DeviceInformationKind::Device,
+        )?.join()?;
+        let now = now_unix_secs();
         let mut out = Vec::new();
         for info in found {
             let name = info.Name()?.to_string();
             if name.is_empty() {
                 continue;
             }
+            let id = info.Id()?.to_string();
             let map = info.Properties()?;
-            let connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
+            let mut connected = prop::<bool>(&map, NODE_CONNECTED).unwrap_or(false);
+            let direct_battery = prop::<u8>(&map, NODE_BATTERY).map(|b| b.min(100));
+            // BLE HID mice/keyboards often drop their link after ~15 s idle while keeping a fresh battery timestamp.
+            if include_sleeping_ble_with_battery && !connected && id.to_ascii_uppercase().starts_with("BTHLE\\") {
+                if let (Some(_), Some(updated)) = (direct_battery, prop::<DateTime>(&map, NODE_BATTERY_UPDATED)) {
+                    if is_recent_winrt_time(updated.UniversalTime, now, BLE_SLEEP_GRACE_SECS) {
+                        connected = true;
+                    }
+                }
+            }
             // Class of device: major class in bits 8..12 (LE nodes carry none: the name decides).
             let major = prop::<u32>(&map, NODE_COD).map(|cod| ((cod >> 8) & 0x1f) as u16);
-            out.push(BtDevice { id: info.Id()?.to_string(), kind: kind_of(major, None, &name), name, connected, paired: true, battery: None });
+            out.push(BtDevice { id, kind: kind_of(major, None, &name), name, connected, paired: true, battery: direct_battery });
         }
         // Battery levels by address, from whichever node of the device carries one.
-        if out.iter().any(|d| d.connected) {
+        if out.iter().any(|d| d.connected && d.battery.is_none()) {
             let nodes = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&HSTRING::from(ALL_BT_AQS), &keys(&[NODE_BATTERY]), DeviceInformationKind::Device)?.join()?;
             let mut levels = std::collections::HashMap::new();
             for info in nodes {
@@ -133,7 +170,9 @@ pub fn devices() -> Result<Vec<BtDevice>, String> {
                 }
             }
             for d in &mut out {
-                d.battery = address(&d.id).and_then(|a| levels.get(&a).copied());
+                if d.battery.is_none() {
+                    d.battery = address(&d.id).and_then(|a| levels.get(&a).copied());
+                }
             }
         }
         Ok(tidy(out))
@@ -167,7 +206,7 @@ pub fn connected_with_battery() -> Vec<BtDevice> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     static LAST: std::sync::Mutex<Option<HashMap<String, u8>>> = std::sync::Mutex::new(None);
-    let mut out: Vec<BtDevice> = devices().unwrap_or_default().into_iter().filter(|d| d.connected).collect();
+    let mut out: Vec<BtDevice> = devices_inner(true).unwrap_or_default().into_iter().filter(|d| d.connected).collect();
     let ask: Vec<String> = out.iter().filter(|d| d.battery.is_none()).filter_map(|d| address(&d.id)).collect();
     if !ask.is_empty() && !BUSY.swap(true, Ordering::SeqCst) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -288,7 +327,13 @@ mod tests {
         assert_eq!(kind_of(None, Some(15), "Logi POP Keys"), "keyboard");
         assert_eq!(kind_of(None, Some(15), "Pebble M350"), "mouse");
         assert_eq!(kind_of(None, None, "Galaxy Buds2"), "audio");
+        assert_eq!(kind_of(None, None, "M5 Ultra Mouse"), "mouse");
+        assert_eq!(kind_of(None, None, "Keychron Keyboard"), "keyboard");
         assert_eq!(kind_of(None, None, "Thermostat"), "other");
+        let now = 1_700_000_000i64;
+        let to_winrt = |unix: i64| unix * 10_000_000 + 116_444_736_000_000_000;
+        assert!(super::is_recent_winrt_time(to_winrt(now - 60), now, super::BLE_SLEEP_GRACE_SECS));
+        assert!(!super::is_recent_winrt_time(to_winrt(now - 3600), now, super::BLE_SLEEP_GRACE_SECS));
     }
 
     /// Live: the nearby scan ends on its own (it used to hang) and lists only unpaired devices.

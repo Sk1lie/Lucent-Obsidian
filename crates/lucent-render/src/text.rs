@@ -8,11 +8,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glyphon::{Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb};
 
-/// Font files read from `%WINDIR%\Fonts` when present.
-const FONT_FILES: [&str; 15] = [
+/// Core Windows fonts loaded at startup (Latin, Cyrillic, Greek, Arabic, Persian, symbols, menu icons).
+const CORE_FONT_FILES: [&str; 8] = [
     "segoeui.ttf",
     // Display face for the lyrics line (variable weight), close to Liner's SF Pro / Inter.
     "SegUIVar.ttf",
@@ -20,17 +21,24 @@ const FONT_FILES: [&str; 15] = [
     "segoeuib.ttf",
     "seguisym.ttf",
     "tahoma.ttf",
+    // Menu glyphs: Windows 11, then Windows 10.
+    "SegoeIcons.ttf",
+    "segmdl2.ttf",
+];
+
+/// CJK fonts (~88 MB total on Windows): loaded lazily only for CJK locales or when CJK/Hangul text is shaped.
+const CJK_FONT_FILES: [&str; 7] = [
     "YuGothR.ttc",
     "YuGothM.ttc",
     "msyh.ttc",
     "msyhbd.ttc",
     "malgun.ttf",
     "malgunbd.ttf",
-    // Menu glyphs: Windows 11, then Windows 10.
-    "SegoeIcons.ttf",
-    "segmdl2.ttf",
     "meiryo.ttc",
 ];
+
+/// Embedded Inter Variable font in `.rdata`: passed to fontdb zero-copy (`Source::Binary(Arc::new(INTER_DATA))`).
+static INTER_DATA: &[u8] = include_bytes!("../fonts/InterVariable.ttf");
 
 /// The interface fonts Settings offers, by family name (Inter is built in, the others come with Windows).
 pub const FONTS: [&str; 9] = ["Inter", "Segoe UI", "Bahnschrift", "Calibri", "Verdana", "Trebuchet MS", "Georgia", "Consolas", "Comic Sans MS"];
@@ -98,31 +106,127 @@ impl Key {
     }
 }
 
-pub struct Text {
-    fonts: FontSystem,
-    swash: SwashCache,
+struct GpuText {
     atlas: TextAtlas,
     /// One per layer (`GlassRenderer::render`): the strings under the menu, then its own.
     renderers: [TextRenderer; 2],
     viewport: Viewport,
+}
+
+/// Process-wide font system and rasterizer shared by every window's `Text` (one `fontdb::Database`, one HarfBuzz/swash
+/// table set, one set of mmapped font files — never duplicated per monitor or panel).
+struct FontHub {
+    fonts: FontSystem,
+    swash: SwashCache,
+    icon_family: Option<String>,
+    cjk_loaded: bool,
+    loaded_families: Vec<&'static str>,
+}
+
+impl FontHub {
+    fn new(locale: &str) -> FontHub {
+        let mut db = fontdb::Database::new();
+        let dir = fonts_dir();
+        for file in CORE_FONT_FILES {
+            let _ = db.load_font_file(dir.join(file));
+        }
+        let cjk_loaded = is_cjk_locale(locale);
+        if cjk_loaded {
+            load_cjk_files(&mut db);
+        }
+        // Inter (SIL OFL 1.1, fonts/Inter-LICENSE.txt), built into the exe: zero-copy slice from `.rdata`.
+        db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_DATA)));
+        db.set_sans_serif_family(INTER);
+        let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+        let icon_family = ["Segoe Fluent Icons", "Segoe MDL2 Assets"].into_iter().find(|n| has(n)).map(str::to_string);
+        let fonts = FontSystem::new_with_locale_and_db(locale.to_string(), db);
+        FontHub { fonts, swash: SwashCache::new(), icon_family, cjk_loaded, loaded_families: Vec::new() }
+    }
+
+    fn ensure_locale(&mut self, locale: &str) {
+        if self.fonts.locale() != locale {
+            let (_, mut db) = std::mem::replace(&mut self.fonts, FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new())).into_locale_and_db();
+            if !self.cjk_loaded && is_cjk_locale(locale) {
+                load_cjk_files(&mut db);
+                self.cjk_loaded = true;
+            }
+            self.fonts = FontSystem::new_with_locale_and_db(locale.to_string(), db);
+        }
+    }
+
+    fn ensure_family(&mut self, family: &'static str) -> &'static str {
+        if family == INTER {
+            return INTER;
+        }
+        if !self.loaded_families.contains(&family) {
+            let files = font_files(family);
+            if !files.is_empty() {
+                let (locale, mut db) = std::mem::replace(&mut self.fonts, FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new())).into_locale_and_db();
+                let dir = fonts_dir();
+                for file in files {
+                    let _ = db.load_font_file(dir.join(file));
+                }
+                self.fonts = FontSystem::new_with_locale_and_db(locale, db);
+            }
+            self.loaded_families.push(family);
+        }
+        if self.fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n == family)) { family } else { INTER }
+    }
+
+    fn ensure_cjk(&mut self) {
+        if self.cjk_loaded {
+            return;
+        }
+        let (locale, mut db) = std::mem::replace(&mut self.fonts, FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new())).into_locale_and_db();
+        load_cjk_files(&mut db);
+        self.fonts = FontSystem::new_with_locale_and_db(locale, db);
+        self.cjk_loaded = true;
+    }
+
+    fn trim_caches(&mut self) {
+        if self.swash.image_cache.len() > 512 {
+            self.swash.image_cache.clear();
+            self.swash.image_cache.shrink_to_fit();
+        }
+        if self.swash.outline_command_cache.len() > 256 {
+            self.swash.outline_command_cache.clear();
+            self.swash.outline_command_cache.shrink_to_fit();
+        }
+    }
+}
+
+fn hub(locale: &str) -> &'static Mutex<FontHub> {
+    static HUB: OnceLock<Mutex<FontHub>> = OnceLock::new();
+    HUB.get_or_init(|| Mutex::new(FontHub::new(locale)))
+}
+
+fn is_cjk_locale(locale: &str) -> bool {
+    locale.starts_with("ja") || locale.starts_with("zh") || locale.starts_with("ko")
+}
+
+fn load_cjk_files(db: &mut fontdb::Database) {
+    let dir = fonts_dir();
+    for file in CJK_FONT_FILES {
+        let _ = db.load_font_file(dir.join(file));
+    }
+}
+
+pub struct Text {
+    cache: Cache,
+    format: wgpu::TextureFormat,
+    /// Allocated lazily on the first non-empty `prepare`: text-free overlays (`Floater`) and hidden panels pay 0 VRAM.
+    gpu: Option<GpuText>,
     /// Shaped buffers by string + style, with their measured `[width, line height]`.
     buffers: HashMap<Key, (Buffer, [f32; 2])>,
     /// A frame's strings are being shaped: the cache must not be cleared under them.
     preparing: bool,
-    icon_family: Option<String>,
+    has_icons: bool,
     /// The interface font (`set_font`).
     family: &'static str,
     /// `han_family` of the UI language.
     han: &'static str,
+    locale: String,
     prepared: [bool; 2],
-}
-
-/// The curated font database (missing files are skipped: Windows N editions, older builds).
-/// Read once per process: every dock's `Text` clones it, and a clone shares the font data (`Arc` sources), so a
-/// second monitor's dock does not load the CJK fonts (tens of MB) again.
-fn font_db() -> (fontdb::Database, Option<String>) {
-    static DB: std::sync::OnceLock<(fontdb::Database, Option<String>)> = std::sync::OnceLock::new();
-    DB.get_or_init(load_font_db).clone()
 }
 
 /// Family name of the embedded Inter variable font.
@@ -132,7 +236,7 @@ fn fonts_dir() -> PathBuf {
     std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts")
 }
 
-/// Load `family` into `db`; the family to use: Inter when Windows does not have it.
+#[cfg(test)]
 fn load_family(db: &mut fontdb::Database, family: &'static str) -> &'static str {
     for file in font_files(family) {
         let _ = db.load_font_file(fonts_dir().join(file));
@@ -146,15 +250,15 @@ fn family_weight(family: &str, weight: u16) -> Weight {
     Weight(if font_files(family).len() == 2 { if weight >= 600 { 700 } else { 400 } } else { weight })
 }
 
+#[cfg(test)]
 fn load_font_db() -> (fontdb::Database, Option<String>) {
     let mut db = fontdb::Database::new();
     let dir = fonts_dir();
-    for file in FONT_FILES {
+    for file in CORE_FONT_FILES {
         let _ = db.load_font_file(dir.join(file));
     }
-    // Inter (SIL OFL 1.1, fonts/Inter-LICENSE.txt), built into the exe: the UI face everywhere, the closest free
-    // match to Apple's SF Pro. Scripts it lacks (Arabic, Thai, CJK…) fall back to the Windows fonts above.
-    db.load_font_data(include_bytes!("../fonts/InterVariable.ttf").to_vec());
+    load_cjk_files(&mut db);
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_DATA)));
     db.set_sans_serif_family(INTER);
     let has = |name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
     let icons = ["Segoe Fluent Icons", "Segoe MDL2 Assets"].into_iter().find(|n| has(n)).map(str::to_string);
@@ -163,21 +267,60 @@ fn load_font_db() -> (fontdb::Database, Option<String>) {
 
 impl Text {
     /// `locale`: BCP 47 tag of the UI language ("ja", "ko", "zh-CN", ...): picks the CJK fallback for Han text.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, locale: &str) -> Text {
-        let (mut db, icon_family) = font_db();
-        let family = load_family(&mut db, *FONT.lock().unwrap_or_else(|e| e.into_inner()));
-        let fonts = FontSystem::new_with_locale_and_db(locale.to_string(), db);
-        let cache = Cache::new(device);
-        // Web: blend in gamma space like the WebView did (the swapchain is a non-sRGB UNORM format).
-        let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, ColorMode::Web);
-        let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
-        let viewport = Viewport::new(device, &cache);
-        Text { fonts, swash: SwashCache::new(), atlas, renderers, viewport, buffers: HashMap::new(), preparing: false, icon_family, family, han: han_family(locale), prepared: [false; 2] }
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat, locale: &str) -> Text {
+        Self::with_cache(Cache::new(device), format, locale)
+    }
+
+    pub(crate) fn with_cache(cache: Cache, format: wgpu::TextureFormat, locale: &str) -> Text {
+        let wanted = *FONT.lock().unwrap_or_else(|e| e.into_inner());
+        let (family, has_icons) = {
+            let mut h = hub(locale).lock().unwrap_or_else(|e| e.into_inner());
+            h.ensure_locale(locale);
+            let f = h.ensure_family(wanted);
+            (f, h.icon_family.is_some())
+        };
+        Text {
+            cache,
+            format,
+            gpu: None,
+            buffers: HashMap::new(),
+            preparing: false,
+            has_icons,
+            family,
+            han: han_family(locale),
+            locale: locale.to_string(),
+            prepared: [false; 2],
+        }
+    }
+
+    /// Update language and interface font without recreating the shared `glyphon::Cache` or atlas unless needed.
+    pub(crate) fn set_locale(&mut self, locale: &str) {
+        let wanted = *FONT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = hub(locale).lock().unwrap_or_else(|e| e.into_inner());
+        h.ensure_locale(locale);
+        self.family = h.ensure_family(wanted);
+        self.has_icons = h.icon_family.is_some();
+        self.han = han_family(locale);
+        self.locale = locale.to_string();
+        self.buffers.clear();
+        self.gpu = None;
+        self.prepared = [false; 2];
+    }
+
+    /// Release GPU glyph atlas and shaped buffers while a window is hidden; seamlessly recreated on next draw.
+    pub(crate) fn release_gpu(&mut self) {
+        self.gpu = None;
+        self.buffers.clear();
+        self.buffers.shrink_to_fit();
+        self.prepared = [false; 2];
+        if let Ok(mut h) = hub(&self.locale).lock() {
+            h.trim_caches();
+        }
     }
 
     /// Whether menu glyphs can be drawn (an icon font is installed).
     pub fn has_icons(&self) -> bool {
-        self.icon_family.is_some()
+        self.has_icons
     }
 
     fn shaped(&mut self, text: &str, style: TextStyle) -> &(Buffer, [f32; 2]) {
@@ -189,12 +332,17 @@ impl Text {
                 self.buffers.clear();
             }
             let line = (style.size * 1.3).ceil();
-            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, line));
             let (text, display) = match text.strip_prefix(DISPLAY) {
                 Some(t) => (t, true),
                 None => (text, false),
             };
-            let family = match (&self.icon_family, style.icons) {
+            let mut h = hub(&self.locale).lock().unwrap_or_else(|e| e.into_inner());
+            if needs_cjk(text) {
+                h.ensure_cjk();
+            }
+            let icon_family = h.icon_family.clone();
+            let mut buffer = Buffer::new(&mut h.fonts, Metrics::new(style.size, line));
+            let family = match (&icon_family, style.icons) {
                 (Some(name), true) => Family::Name(name),
                 _ if display => Family::Name(self.family),
                 _ if has_han(text) => Family::Name(self.han),
@@ -206,11 +354,11 @@ impl Text {
             let attrs = Attrs::new().family(family).weight(weight).cache_key_flags(glyphon::cosmic_text::CacheKeyFlags::DISABLE_HINTING);
             buffer.set_size(None, None);
             buffer.set_text(text, &attrs, Shaping::Advanced, None);
-            buffer.shape_until_scroll(&mut self.fonts, false);
+            buffer.shape_until_scroll(&mut h.fonts, false);
             let width = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil();
             // Sized to the text: a right-to-left line is aligned to the buffer's right edge.
             buffer.set_size(Some(width + 1.0), Some(line));
-            buffer.shape_until_scroll(&mut self.fonts, false);
+            buffer.shape_until_scroll(&mut h.fonts, false);
             self.buffers.insert(key.clone(), (buffer, [width, line]));
         }
         &self.buffers[&key]
@@ -223,6 +371,10 @@ impl Text {
 
     /// Shape and upload this frame's strings; those from `over` on are the top layer.
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], draws: &[TextDraw], over: usize) {
+        if draws.is_empty() {
+            self.prepared = [false; 2];
+            return;
+        }
         // Room for this frame first, so nothing it shapes is dropped before it is drawn.
         if self.buffers.len() + draws.len() > 256 {
             self.buffers.clear();
@@ -232,8 +384,17 @@ impl Text {
             self.shaped(&d.text, d.style);
         }
         self.preparing = false;
-        self.viewport.update(queue, Resolution { width: size[0], height: size[1] });
+        let gpu = self.gpu.get_or_insert_with(|| {
+            // Web: blend in gamma space like the WebView did (the swapchain is a non-sRGB UNORM format).
+            let mut atlas = TextAtlas::with_color_mode(device, queue, &self.cache, self.format, ColorMode::Web);
+            let renderers = std::array::from_fn(|_| TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None));
+            let viewport = Viewport::new(device, &self.cache);
+            GpuText { atlas, renderers, viewport }
+        });
+        gpu.viewport.update(queue, Resolution { width: size[0], height: size[1] });
         let (under, top) = draws.split_at(over);
+        let mut h = hub(&self.locale).lock().unwrap_or_else(|e| e.into_inner());
+        let FontHub { fonts, swash, .. } = &mut *h;
         for (n, layer) in [under, top].into_iter().enumerate() {
             let areas = layer.iter().filter_map(|d| {
                 let (buffer, _) = self.buffers.get(&Key::of(&d.text, d.style))?;
@@ -248,19 +409,26 @@ impl Text {
                     custom_glyphs: &[],
                 })
             });
-            self.prepared[n] = self.renderers[n].prepare(device, queue, &mut self.fonts, &mut self.atlas, &self.viewport, areas, &mut self.swash).is_ok() && !layer.is_empty();
+            self.prepared[n] = gpu.renderers[n].prepare(device, queue, fonts, &mut gpu.atlas, &gpu.viewport, areas, swash).is_ok() && !layer.is_empty();
         }
     }
 
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, layer: usize) {
         if self.prepared[layer] {
-            let _ = self.renderers[layer].render(&self.atlas, &self.viewport, pass);
+            if let Some(gpu) = &self.gpu {
+                let _ = gpu.renderers[layer].render(&gpu.atlas, &gpu.viewport, pass);
+            }
         }
     }
 
     /// After the frame: glyphs no longer used can leave the atlas.
     pub(crate) fn trim(&mut self) {
-        self.atlas.trim();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.atlas.trim();
+        }
+        if let Ok(mut h) = hub(&self.locale).lock() {
+            h.trim_caches();
+        }
     }
 }
 
@@ -272,6 +440,24 @@ fn han_family(locale: &str) -> &'static str {
 
 fn has_han(text: &str) -> bool {
     text.chars().any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
+}
+
+fn needs_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF
+                | 0x3000..=0x30FF
+                | 0x3130..=0x318F
+                | 0x31F0..=0x31FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+                | 0xFF66..=0xFF9F
+                | 0x20000..=0x2FA1F
+        )
+    })
 }
 
 #[cfg(test)]

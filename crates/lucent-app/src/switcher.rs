@@ -188,7 +188,8 @@ pub struct Switcher {
 
 impl Switcher {
     pub fn new(event_loop: &ActiveEventLoop, gpus: &mut Vec<Gpu>, lang: Lang, excluded: bool) -> Result<Switcher, String> {
-        let panel = Panel::new(event_loop, gpus, (0, 0), Grid::new(1, (800.0, 600.0)).size(), RADIUS, lang, "LucentObsidianSwitcher", excluded)?;
+        let mut panel = Panel::new(event_loop, gpus, (0, 0), (1.0, 1.0), RADIUS, lang, "LucentObsidianSwitcher", excluded)?;
+        panel.release_hidden();
         Ok(Switcher { panel, excluded, wins: Vec::new(), sel: 0, grid: Grid::default(), rtl: false, open: false, due: None, released: false, cursor: None })
     }
 
@@ -226,6 +227,9 @@ impl Switcher {
             let _ = window_previews::show_live(self.panel.hwnd.0 as isize, self.panel.scale, Vec::new());
         }
         self.panel.hide();
+        self.panel.release_hidden();
+        self.wins.clear();
+        self.wins.shrink_to_fit();
         self.open = false;
         self.due = None;
         closed();

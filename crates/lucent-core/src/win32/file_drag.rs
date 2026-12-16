@@ -213,8 +213,12 @@ fn put_text(data: &IDataObject, text: &str) -> windows::core::Result<()> {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     let g: HGLOBAL = super::clipboard::global_from(&bytes).map_err(|e| windows::core::Error::new(E_FAIL, e))?;
     let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
-    // true: the data object owns the memory from here.
-    unsafe { data.SetData(&format(CF_UNICODETEXT), &m, true) }
+    // true: the data object owns the memory on success; on failure we must free it ourselves.
+    let res = unsafe { data.SetData(&format(CF_UNICODETEXT), &m, true) };
+    if res.is_err() {
+        unsafe { let _ = windows::Win32::Foundation::GlobalFree(Some(g)); }
+    }
+    res
 }
 
 /// Runs the whole drag, until the button is let go; true = dropped somewhere. Call it on its own thread: OLE needs an

@@ -40,6 +40,7 @@ mod picker;
 mod settings;
 mod wizard;
 mod shell;
+mod snip;
 mod switcher;
 mod toast;
 mod ui;
@@ -141,6 +142,12 @@ enum UserEvent {
     WinKey(u64),
     /// An Alt+Tab key, the windows when it opens the switcher, and when it came.
     AltTab(win_key::AltKey, Option<Vec<switcher::Win>>, Instant),
+    /// Deferred working-set trim requested by a background task (file index build, clipboard image capture).
+    Trim(Duration),
+    /// Shader preview PNGs finished rendering on GPU: reload pending wallpaper thumbnails in Settings.
+    WallpaperThumbsReady,
+    /// Interactive snip finished: restore docks that were hidden during capture.
+    SnipDone,
 }
 
 impl From<shell::Event> for UserEvent {
@@ -287,7 +294,7 @@ fn key_down(vk: u16) -> bool {
 /// While a menu is open it also watches Escape and presses outside Lucent: the dock never takes the keyboard focus
 /// (WS_EX_NOACTIVATE), and a press on another window never reaches it.
 fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
-    let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
+    let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).stack_size(256 * 1024).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
         let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
         while !shared.gone.load(Ordering::Relaxed) {
@@ -320,13 +327,14 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
 fn start_apps_thread(proxy: EventLoopProxy<UserEvent>, wake: Receiver<()>) {
     let _ = std::thread::Builder::new().name("lucent-apps".into()).spawn(move || {
         let own = unsafe { GetCurrentProcessId() };
-        let mut last = String::new();
+        let mut last: Vec<AppEntry> = Vec::new();
+        let mut seeded = false;
         loop {
             note_foreground(own);
             let list = apps_enum::list_apps();
-            let key = serde_json::to_string(&list).unwrap_or_default();
-            if key != last {
-                last = key;
+            if !seeded || list != last {
+                seeded = true;
+                last = list.clone();
                 if proxy.send_event(UserEvent::Apps(list)).is_err() {
                     return;
                 }
@@ -506,7 +514,7 @@ fn run(cmd: Command, icon: Option<[i32; 4]>, wake: Sender<()>) {
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::FloatWidget(..) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
-            Command::PickFramePicture(_) | Command::PickAppIcon(_) | Command::ResetAppIcon(_) | Command::FloatPicture(_) | Command::FloatNew | Command::SaveNote(..) | Command::SetSpan(..) => Ok(()),
+            Command::PickFramePicture(_) | Command::PickAppIcon(_) | Command::ResetAppIcon(_) | Command::FloatPicture(_) | Command::FloatNew | Command::SetWidths(..) => Ok(()),
         };
         if let Err(e) = result {
             eprintln!("lucent-obsidian: {cmd:?} failed: {e}");
@@ -661,9 +669,13 @@ impl Bar {
             self.shown = true;
             overlay::show_no_activate(self.hwnd);
         }
+        if !self.live() && self.body == Body::Solid && !self.renderer.has_frame() {
+            self.upload_flat();
+        }
         if self.main() && self.live() {
             graphics::set_paused(false);
         }
+        self.dirty = true;
         self.redraw();
     }
 
@@ -672,6 +684,12 @@ impl Bar {
         overlay::hide(self.hwnd);
         if self.main() && self.live() {
             graphics::set_paused(true);
+        }
+        if self.full {
+            self.renderer.release_hidden();
+            if self.live() {
+                self.frame_size = (0, 0);
+            }
         }
         self.sync_thumbs();
     }
@@ -690,9 +708,14 @@ impl Bar {
                 return;
             }
         }
+        // Pure/solid themes render directly via `pure_comp_group` in lucent-render without a backdrop or blur chain.
+        if self.body == Body::Pure || self.test_pill {
+            self.frame_size = (32, 16);
+            return;
+        }
         let c = self.dock.theme.surface;
         let px = |v: f32| ((v * c[3] + 0.25 * (1.0 - c[3])).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let flat: Vec<u8> = if self.test_pill { [0x30u8, 0x80, 0xF0, 0xFF] } else { [px(c[2]), px(c[1]), px(c[0]), 0xFF] }.repeat(32 * 16);
+        let flat: Vec<u8> = [px(c[2]), px(c[1]), px(c[0]), 0xFF].repeat(32 * 16);
         self.renderer.upload(32, 16, &flat);
         self.frame_size = (32, 16);
     }
@@ -942,9 +965,12 @@ struct App {
     bars: Vec<Bar>,
     gpus: Vec<Gpu>,
     apps: Vec<AppEntry>,
-    /// Decoded icons, uploaded to every dock (one decode per icon whatever the number of monitors).
-    // shortcut: never evicted (a few tens of KB per app seen this session); bound it if sessions run for weeks.
-    icon_cache: HashMap<String, Vec<Vec<u8>>>,
+    /// Decoded icons (bounded LRU of 96 entries ≈ 2 MB), uploaded on demand to windows that requested them.
+    icon_cache: lucent_core::lru::LruCache<Vec<Vec<u8>>>,
+    /// Deferred one-shot working-set trim (after startup, closing heavy panels, or core background spikes).
+    trim_due: Option<Instant>,
+    /// Periodic idle cleanup (drops stale file search index and trims cold pages).
+    idle_trim_due: Instant,
     requested: HashSet<String>,
     icons: Sender<String>,
     /// Decoded widget pictures (the latest few), uploaded to every dock.
@@ -994,9 +1020,8 @@ struct App {
     settings_save: Option<Instant>,
     /// The Setup Wizard while it is open.
     wizard: Option<wizard::Wizard>,
-    /// Alerts already fired, AI burn samples, last revenue; when the next prayer alert and calendar window are due.
+    /// Alerts already fired, AI burn samples; when the next calendar window is due.
     automations: automations::Automations,
-    prayer_due: Option<Instant>,
     calendar_due: Option<Instant>,
     /// Settings › About « Install and restart »: the verified installer, started once the loop has ended.
     install: Option<std::path::PathBuf>,
@@ -1025,6 +1050,10 @@ struct App {
     screen_settings: std::collections::BTreeMap<String, Settings>,
     /// The PC woke from sleep: the bars are made again then, once the screens are back.
     rebuild_at: Option<Instant>,
+    /// Native live wallpaper engine (`None` when disabled -> 0 overhead).
+    wallpaper: Option<lucent_wallpaper::WallpaperEngine>,
+    /// Cached monitor geometry for the wallpaper engine (primary first, then left-to-right).
+    wallpaper_monitors: Vec<lucent_wallpaper::occlusion::MonitorInfo>,
     /// A copy that takes over was started (GPU device lost).
     restarting: bool,
     /// « Visible dans les captures » turns itself off then (`CAPTURE_VISIBLE_FOR` after it was turned on or Lucent started).
@@ -1229,6 +1258,14 @@ impl App {
         }
         telemetry::set_demand(MAIN, needs.contains(&Need::Telemetry));
         telemetry::set_dock_hidden(!self.bars.iter().any(Bar::visible));
+        lucent_core::win32::ping::configure(&self.settings.ping_target, &self.settings.ping_host, self.settings.ping_interval);
+        lucent_core::win32::ping::set_demand(needs.contains(&Need::Ping) && self.bars.iter().any(Bar::visible), self.sink.clone());
+        // If Phone Link widget was removed from every dock, stop its LAN server immediately (0 threads).
+        if !self.bars.iter().any(|b| b.dock.widgets.items.iter().any(|it| it.widget == "phone-link"))
+            && lucent_core::phone_link::is_running()
+        {
+            lucent_core::phone_link::stop();
+        }
         self.poller.demand(needs.clone());
         self.demand = needs;
     }
@@ -1236,8 +1273,6 @@ impl App {
     /// What is read whatever the docks show (island, pinned widgets, picker, automations).
     fn extra_needs(&self, needs: &mut Vec<Need>) {
         // The LiveIsland follows the media session whatever the dock shows; pinned widgets read what they read on the bar.
-        // The wheel over app icons sets their volume: the mixer is always read.
-        needs.push(Need::Mixer);
         // The music bulge and the cover ambiance follow the player even with no music widget on the bar.
         if self.island_item.is_some() || self.settings.sound_wave || self.settings.music_ambiance {
             needs.push(Need::Media);
@@ -1246,10 +1281,10 @@ impl App {
         if let Some(p) = &self.picker {
             needs.extend(p.needs());
         }
-        // The automations read the calendar, AI and revenue feeds even with no such widget (the poller only fetches
+        // The automations read the calendar and AI feeds even with no such widget (the poller only fetches
         // the providers the user configured, like the Tauri app's).
         let a = &self.settings.automations;
-        if a.pre_meeting_pause.enabled || a.renewal_reminder.enabled || a.ai_limit_warning.enabled || a.revenue_milestone.enabled {
+        if a.pre_meeting_pause.enabled || a.renewal_reminder.enabled || a.ai_limit_warning.enabled {
             needs.push(Need::Providers);
         }
     }
@@ -1261,6 +1296,9 @@ impl App {
         }
         // The first trim comes once the docks are hidden and the polls stopped; then every 20 s (see Tick).
         self.gaming = on.then(|| Instant::now() + Duration::from_millis(1500));
+        if let Some(w) = &self.wallpaper {
+            w.set_gaming(on);
+        }
         if let Some(is) = &mut self.island {
             is.suppressed = on;
             is.sync_visible();
@@ -1273,9 +1311,14 @@ impl App {
         lucent_core::win32::exit_log(&format!("lucent-obsidian: game mode {}", if on { "on, quiet" } else { "off" }));
     }
 
+    fn schedule_trim(&mut self, delay: Duration) {
+        let at = Instant::now() + delay;
+        self.trim_due = Some(self.trim_due.map_or(at, |cur| cur.min(at)));
+    }
+
     /// An icon a widget of dock `i` shows: from the decoded cache, else from the loader (it reaches every dock).
     fn want_icon(&mut self, i: usize, key: String) {
-        match self.icon_cache.get(&key) {
+        match self.icon_cache.get_ref(&key) {
             Some(mips) => {
                 let bar = &mut self.bars[i];
                 let layer = bar.dock.icons.assign(&key);
@@ -1445,7 +1488,7 @@ impl App {
     fn create_bar(&mut self, event_loop: &ActiveEventLoop, monitor: MonitorHandle, index: usize) -> Result<Bar, String> {
         let (base, full) = self.base(&monitor).ok_or("GetMonitorInfo failed")?;
         let mut dock = Dock::new(self.settings_for(&monitor), self.lang);
-        dock.media = self.media.clone();
+        dock.media = self.media.as_ref().map(|m| (m.w, m.h));
         dock.set_start_list(self.start_list.clone());
         let r = overlay::bar_rect(base, monitor.scale_factor(), dock.window_height() as f64, PAD as f64, dock.settings.edge_offset(), &dock.settings.position);
         let label = if index == 0 { MAIN.to_string() } else { format!("{MAIN}-{index}") };
@@ -1548,14 +1591,17 @@ impl App {
             stone: None,
         };
         bar.dock.set_layout(self.layout_of(&bar.monitor));
-        if let Some(m) = &bar.dock.media {
+        if let Some(m) = &self.media {
             bar.renderer.set_media(m.w, m.h, &m.frames[self.media_due.map_or(0, |_| bar.dock.media_frame)].0);
         }
-        // Icons already decoded for the other docks.
-        bar.dock.set_apps(self.apps.clone());
-        for (key, mips) in &self.icon_cache {
-            let layer = bar.dock.icons.assign(key);
-            bar.renderer.set_icon(layer, mips);
+        // Only upload cached icons for the apps currently on this bar (avoids thrashing the 64-layer array).
+        for key in bar.dock.set_apps(self.apps.clone()) {
+            if let Some(mips) = self.icon_cache.get_ref(&key) {
+                let layer = bar.dock.icons.assign(&key);
+                bar.renderer.set_icon(layer, mips);
+            } else if self.requested.insert(key.clone()) {
+                let _ = self.icons.send(key);
+            }
         }
         for (key, (mips, uv)) in &self.picture_cache {
             let layer = bar.dock.pictures.assign(key, *uv);
@@ -1617,13 +1663,210 @@ impl App {
         self.icon_rects.clear();
         self.sync_icon_rects();
         self.sync_keys();
+        self.refresh_wallpaper_monitors(event_loop);
+        self.sync_wallpaper();
         Ok(())
+    }
+
+    fn refresh_wallpaper_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        let mut mons: Vec<MonitorHandle> = event_loop.available_monitors().collect();
+        let primary = event_loop.primary_monitor().map(|m| m.hmonitor());
+        mons.sort_by_key(|m| (Some(m.hmonitor()) != primary, m.position().x, m.position().y));
+        self.wallpaper_monitors = mons
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let (work, full) = overlay::areas(hmonitor(&m))?;
+                let hz = m.refresh_rate_millihertz().map(|mh| (mh / 1000).max(30)).unwrap_or(60);
+                Some(lucent_wallpaper::occlusion::MonitorInfo {
+                    id: i.to_string(),
+                    name: m.name().unwrap_or_else(|| format!("Monitor {}", i + 1)),
+                    rect: lucent_wallpaper::occlusion::RectI::from_win(full),
+                    work: lucent_wallpaper::occlusion::RectI::from_win(work),
+                    refresh_hz: hz,
+                })
+            })
+            .collect();
+    }
+
+    fn sync_wallpaper(&mut self) {
+        if !self.settings.wallpaper.enabled {
+            if let Some(mut w) = self.wallpaper.take() {
+                w.shutdown();
+                self.trim_due = Some(Instant::now() + Duration::from_secs(2));
+            }
+            self.publish_wallpaper_status();
+            return;
+        }
+        let library = lucent_core::storage::wallpapers::list(self.host.db());
+        if let Some(w) = &self.wallpaper {
+            w.apply(self.settings.wallpaper.clone(), library);
+            w.set_monitors(self.wallpaper_monitors.clone());
+        } else if let Some(gpu) = self.gpus.first().cloned() {
+            let engine = lucent_wallpaper::WallpaperEngine::start(
+                gpu,
+                self.settings.wallpaper.clone(),
+                library,
+                self.wallpaper_monitors.clone(),
+                self.gaming.is_some(),
+            );
+            self.wallpaper = Some(engine);
+        }
+        self.publish_wallpaper_status();
+    }
+
+    fn ensure_wallpaper_thumbs(&self) {
+        let library = lucent_core::storage::wallpapers::list(self.host.db());
+        let Some(gpu) = self.gpus.first().cloned() else { return };
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name("lucent-wp-thumbs".into()).spawn(move || {
+            if lucent_wallpaper::generate_missing_shader_thumbnails(&gpu, &library) > 0 {
+                let _ = proxy.send_event(UserEvent::WallpaperThumbsReady);
+            }
+        });
+    }
+
+    fn publish_wallpaper_status(&mut self) {
+        let payload = if let Some(w) = &self.wallpaper {
+            let st = w.status();
+            let mode = match st.attach_mode {
+                Some(lucent_wallpaper::desktop::AttachMode::ClassicWorkerW) => "WorkerW",
+                Some(lucent_wallpaper::desktop::AttachMode::RaisedProgman) => "Win11 Progman",
+                None => "",
+            };
+            let paused = match st.paused_reason {
+                Some(lucent_wallpaper::occlusion::PauseReason::Occluded) => "Window covered",
+                Some(lucent_wallpaper::occlusion::PauseReason::Battery) => "Battery",
+                Some(lucent_wallpaper::occlusion::PauseReason::SessionLocked) => "Locked",
+                Some(lucent_wallpaper::occlusion::PauseReason::DisplayOff) => "Display off",
+                Some(lucent_wallpaper::occlusion::PauseReason::RemoteDesktop) => "Remote Desktop",
+                Some(lucent_wallpaper::occlusion::PauseReason::GameMode) => "Game Mode",
+                None => "",
+            };
+            serde_json::json!({
+                "running": st.running,
+                "activeMonitors": st.active_monitors,
+                "totalMonitors": st.total_monitors,
+                "ramBuffered": st.ram_buffered_videos,
+                "attachMode": mode,
+                "pausedReason": paused,
+                "deepUnloaded": st.deep_unloaded,
+                "error": st.last_error.unwrap_or_default(),
+            })
+        } else {
+            serde_json::json!({ "running": false })
+        };
+        if let Some(bar) = self.bars.first_mut() {
+            if bar.dock.widgets.data.apply("wallpaper:status", payload) {
+                if let Some(p) = &self.settings_panel {
+                    p.panel.redraw();
+                }
+            }
+        }
     }
 
     /// The keyboard helper for the keys Lucent takes over: the lone Win key (it gives the primary dock the keyboard) and
     /// Alt+Tab.
     fn sync_keys(&self) {
         win_key::set_enabled(self.bars.first().map(|b| b.hwnd), self.settings.win_key_menu, self.settings.alt_tab, self.settings.admin_keys);
+        sentinel::set_screenshot_hotkeys(
+            &self.settings.screenshot_hotkey,
+            &self.settings.screenshot_ocr_hotkey,
+            &self.settings.screenshot_picker_hotkey,
+        );
+    }
+
+    /// Launches a screenshot / eyedropper / OCR capture: closes flyouts, hides docks so they
+    /// never appear on the screenshot, runs the Win32+GDI snip overlay on a short-lived thread,
+    /// then restores docks and handles clipboard/save/OCR/toast.
+    fn start_snip(&mut self, mode: snip::SnipMode) {
+        if snip::is_active() {
+            return;
+        }
+        for bar in &mut self.bars {
+            bar.dock.dismiss();
+            overlay::hide(bar.hwnd);
+        }
+        let proxy = self.proxy.clone();
+        let sink = self.sink.clone();
+        let lang = self.lang;
+        let copy = self.settings.screenshot_copy;
+        let save = self.settings.screenshot_save;
+        let folder = lucent_core::win32::screen_grab::resolve_folder(&self.settings.screenshot_folder);
+        let _ = std::thread::Builder::new().name("lucent-snip".into()).spawn(move || {
+            // Brief wait for DWM to finish hiding the dock window before BitBlt.
+            std::thread::sleep(Duration::from_millis(60));
+            let outcome = snip::run(mode);
+            let _ = proxy.send_event(UserEvent::SnipDone);
+
+            let emit_toast = |id: &str, kind: &str, title: String, body: Option<String>| {
+                sink.emit("toast", serde_json::json!({
+                    "id": id,
+                    "kind": kind,
+                    "title": title,
+                    "subtitle": body,
+                }));
+            };
+
+            match outcome {
+                Ok(snip::SnipOutcome::Image { bgra, width, height }) => {
+                    let mut copied = false;
+                    let mut saved_name: Option<String> = None;
+                    if copy {
+                        if let Err(e) = clipboard::copy_image(&bgra, width, height) {
+                            eprintln!("lucent-obsidian: screenshot copy failed: {e}");
+                        } else {
+                            copied = true;
+                        }
+                    }
+                    if save {
+                        match lucent_core::win32::screen_grab::save_png(&bgra, width, height, &folder) {
+                            Ok(path) => {
+                                saved_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                            }
+                            Err(e) => eprintln!("lucent-obsidian: screenshot save failed: {e}"),
+                        }
+                    }
+                    let title = if saved_name.is_some() {
+                        i18n::ui(lang, "screenshot.saved").to_string()
+                    } else if copied {
+                        i18n::ui(lang, "screenshot.copied").to_string()
+                    } else {
+                        return;
+                    };
+                    let body = saved_name.or_else(|| Some(format!("{width} × {height}")));
+                    emit_toast("screenshot", "info", title, body);
+                }
+                Ok(snip::SnipOutcome::Color { r, g, b }) => {
+                    let (hex, rgb) = lucent_core::win32::screen_grab::format_color(r, g, b);
+                    let _ = clipboard::copy_text(&hex);
+                    sink.emit("screenshot:color", serde_json::json!({ "hex": hex, "rgb": rgb }));
+                    emit_toast("screenshot-color", "info", i18n::ui(lang, "screenshot.colorCopied").into(), Some(format!("{hex}  {rgb}")));
+                }
+                Ok(snip::SnipOutcome::OcrImage { bgra, width, height }) => {
+                    match lucent_core::win32::ocr::recognize_bgra(&bgra, width, height) {
+                        Ok(txt) if !txt.trim().is_empty() => {
+                            let _ = clipboard::copy_text(&txt);
+                            let preview: String = txt.chars().take(100).collect();
+                            emit_toast("screenshot-ocr", "info", i18n::ui(lang, "screenshot.ocrCopied").into(), Some(preview));
+                        }
+                        Ok(_) => {
+                            emit_toast("screenshot-ocr", "warning", i18n::ui(lang, "screenshot.ocrEmpty").into(), None);
+                        }
+                        Err(lucent_core::win32::ocr::OcrError::NoLanguagePack) => {
+                            emit_toast("screenshot-ocr", "warning", i18n::ui(lang, "screenshot.ocrNoPack").into(), None);
+                        }
+                        Err(e) => {
+                            emit_toast("screenshot-ocr", "warning", i18n::ui(lang, "screenshot.ocrEmpty").into(), Some(e.to_string()));
+                        }
+                    }
+                }
+                Ok(snip::SnipOutcome::Cancelled) => {}
+                Err(e) => {
+                    eprintln!("lucent-obsidian: snip failed: {e}");
+                }
+            }
+        });
     }
 
     /// Hidden, ready for the next Alt+Tab (a window and its renderer take too long to build on the key press).
@@ -1687,7 +1930,7 @@ impl App {
         let (Some(s), Some(bar)) = (self.switcher.as_mut(), self.bars.first()) else { return };
         let style = panel::Style { settings: &self.settings, theme: &bar.dock.theme, size: &bar.dock.size, lang: self.lang };
         for key in s.draw(&style, &bar.dock.widgets.data) {
-            match self.icon_cache.get(&key) {
+            match self.icon_cache.get_ref(&key) {
                 Some(mips) => {
                     s.panel.set_icon(&key, mips);
                     s.panel.redraw();
@@ -1820,6 +2063,11 @@ impl App {
             self.save_settings();
         }
         win_key::set_enabled(None, false, false, false);
+        lucent_core::phone_link::stop();
+        lucent_core::win32::ping::set_demand(false, self.sink.clone());
+        if let Some(mut w) = self.wallpaper.take() {
+            w.shutdown();
+        }
         self.switcher = None;
         self.island = None;
         self.pinned.clear();
@@ -1864,8 +2112,15 @@ impl App {
                 // A bar resized or moved by hand: with a bar per screen, only that one.
                 return self.apply_for(event_loop, self.edit_bar, new);
             }
-            Command::SetSpan(instance, span) => {
-                let items: Vec<widgets::Item> = self.edit_layout().iter().map(|it| if &it.instance == instance { widgets::Item { span: *span, ..it.clone() } } else { it.clone() }).collect();
+            Command::SetWidths(updates) => {
+                let items: Vec<widgets::Item> = self
+                    .edit_layout()
+                    .iter()
+                    .map(|it| match updates.iter().find(|(inst, _, _)| inst == &it.instance) {
+                        Some((_, span, width)) => widgets::Item { span: *span, width: *width, ..it.clone() },
+                        None => it.clone(),
+                    })
+                    .collect();
                 return self.apply_layout(&items);
             }
             Command::MoveWidget(inst, anchor, after) => {
@@ -1902,7 +2157,6 @@ impl App {
                 self.runner.send(Act::FloatPick(self.bars[i].hwnd.0 as isize, title));
                 return;
             }
-            Command::SaveNote(id, text) => return self.runner.send(Act::NoteSave(id.clone(), text.clone())),
             Command::PickStartPicture => {
                 let title = i18n::ui(self.lang, "startbtn.change").trim_end_matches('…').to_string();
                 self.runner.send(Act::StartImage(self.bars[i].hwnd.0 as isize, title));
@@ -2092,9 +2346,24 @@ impl App {
                     self.icon_rects.clear();
                     self.sync_icon_rects();
                 }
+                if self.settings_panel.is_some() {
+                    self.publish_wallpaper_status();
+                }
                 if self.gaming.is_some_and(|due| Instant::now() >= due) {
                     self.gaming = Some(Instant::now() + Duration::from_secs(20));
                     lucent_core::win32::working_set::trim_own_working_set();
+                }
+                let now = Instant::now();
+                if self.trim_due.is_some_and(|due| now >= due) {
+                    self.trim_due = None;
+                    lucent_core::win32::working_set::trim_own_working_set();
+                }
+                if now >= self.idle_trim_due {
+                    self.idle_trim_due = now + Duration::from_secs(300);
+                    lucent_core::win32::file_search::clear_if_idle(Duration::from_secs(180));
+                    if self.settings_panel.is_none() && self.picker.is_none() && self.wizard.is_none() {
+                        lucent_core::win32::working_set::trim_own_working_set();
+                    }
                 }
             }
             watch::Event::Game(on) => {
@@ -2425,7 +2694,7 @@ impl App {
             self.runner.send(a);
         }
         for key in frame.icons {
-            match self.icon_cache.get(&key) {
+            match self.icon_cache.get_ref(&key) {
                 Some(mips) => p.panel.set_icon(&key, mips),
                 None => {
                     if self.requested.insert(key.clone()) {
@@ -2488,6 +2757,7 @@ impl App {
         match &event {
             WindowEvent::CloseRequested => {
                 self.picker = None;
+                self.schedule_trim(Duration::from_secs(2));
                 return;
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
@@ -2513,7 +2783,7 @@ impl App {
         }
         // The previews' app icons and covers: from the caches the docks fill, else decoded for both.
         for key in out.frame.icons {
-            match self.icon_cache.get(&key) {
+            match self.icon_cache.get_ref(&key) {
                 Some(mips) => p.panel.set_icon(&key, mips),
                 None => {
                     if self.requested.insert(key.clone()) {
@@ -2538,6 +2808,7 @@ impl App {
         }
         if out.close {
             self.picker = None;
+            self.schedule_trim(Duration::from_secs(2));
         }
     }
 
@@ -2563,6 +2834,7 @@ impl App {
         match &event {
             WindowEvent::CloseRequested => {
                 self.settings_panel = None;
+                self.schedule_trim(Duration::from_secs(2));
                 return;
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
@@ -2597,11 +2869,24 @@ impl App {
         let out = p.draw(&style, &bar.dock.widgets.data);
         // Its Lucide icons: rasterized once by the icon thread, shared through the cache.
         for key in &out.frame.icons {
-            match self.icon_cache.get(key) {
+            match self.icon_cache.get_ref(key) {
                 Some(mips) => p.panel.set_icon(key, mips),
                 None => {
                     if self.requested.insert(key.clone()) {
                         let _ = self.icons.send(key.clone());
+                    }
+                }
+            }
+        }
+        for (key, src) in &out.frame.pictures {
+            if src.is_empty() {
+                continue;
+            }
+            match self.picture_cache.get(key) {
+                Some((mips, uv)) => p.panel.set_picture(key, mips, *uv),
+                None => {
+                    if self.requested.insert(key.clone()) {
+                        let _ = self.pictures.send((key.clone(), src.clone()));
                     }
                 }
             }
@@ -2617,6 +2902,7 @@ impl App {
         }
         if out.close {
             self.settings_panel = None;
+            self.schedule_trim(Duration::from_secs(2));
         }
     }
 
@@ -2686,6 +2972,29 @@ impl App {
         if new.music_ambiance != old.music_ambiance {
             self.sync_ambient();
         }
+        if new.ping_target != old.ping_target || new.ping_host != old.ping_host || new.ping_interval != old.ping_interval {
+            lucent_core::win32::ping::configure(&new.ping_target, &new.ping_host, new.ping_interval);
+        }
+        if new.phone_link_folder != old.phone_link_folder {
+            lucent_core::phone_link::set_folder(&new.phone_link_folder);
+        }
+        if new.screenshot_hotkey != old.screenshot_hotkey
+            || new.screenshot_ocr_hotkey != old.screenshot_ocr_hotkey
+            || new.screenshot_picker_hotkey != old.screenshot_picker_hotkey
+        {
+            sentinel::set_screenshot_hotkeys(
+                &new.screenshot_hotkey,
+                &new.screenshot_ocr_hotkey,
+                &new.screenshot_picker_hotkey,
+            );
+            let (s0, s1, s2) = sentinel::screenshot_hotkey_status();
+            if (new.screenshot_hotkey != old.screenshot_hotkey && s0 == "taken")
+                || (new.screenshot_ocr_hotkey != old.screenshot_ocr_hotkey && s1 == "taken")
+                || (new.screenshot_picker_hotkey != old.screenshot_picker_hotkey && s2 == "taken")
+            {
+                self.toast(event_loop, toast::Toast::new("hotkey-taken", "warning", i18n::ui(self.lang, "settings.hotkeyTaken"), None));
+            }
+        }
         // The diagnostics trail: whitelisted values, other keys by name only.
         lucent_core::diagnostics::settings_saved(&old, &new);
         // A command-line override (--theme, --frost, --lang) lasts until Settings changes that setting.
@@ -2731,8 +3040,9 @@ impl App {
         if new.start_button_image_path != old.start_button_image_path {
             self.media = new.start_button_image_path.as_deref().and_then(start_media);
             self.media_due = self.media.as_ref().filter(|m| m.frames.len() > 1).map(|m| Instant::now() + m.frames[0].1);
+            let dims = self.media.as_ref().map(|m| (m.w, m.h));
             for bar in &mut self.bars {
-                bar.dock.media = self.media.clone();
+                bar.dock.media = dims;
                 bar.dock.media_frame = 0;
                 if let Some(m) = &self.media {
                     bar.renderer.set_media(m.w, m.h, &m.frames[0].0);
@@ -2767,6 +3077,9 @@ impl App {
             if gpu_changed {
                 // The docks are rebuilt on the processor just picked: the old devices and the genie overlay on them go
                 // first, so the new ones are built on the chosen adapter.
+                if let Some(mut w) = self.wallpaper.take() {
+                    w.shutdown();
+                }
                 self.gpus.clear();
                 self.genie_installed = false;
             }
@@ -2834,6 +3147,9 @@ impl App {
             }
             self.sync_bands();
         }
+        if new.wallpaper != old.wallpaper {
+            self.sync_wallpaper();
+        }
         if new.admin_keys != old.admin_keys {
             let (on, host) = (new.admin_keys, self.host.clone());
             if !on {
@@ -2867,11 +3183,8 @@ impl App {
                 return self.quit(event_loop, concat!("main.rs:", line!()));
             }
         }
-        if !same(&new.providers, &old.providers) || !same(&new.prayer, &old.prayer) || new.simulation != old.simulation {
+        if !same(&new.providers, &old.providers) || new.simulation != old.simulation {
             self.runner.send(Act::RefreshAll);
-        }
-        if !same(&new.prayer, &old.prayer) {
-            self.prayer_alerts(event_loop);
         }
         if !same(&new.automations, &old.automations) {
             self.calendar_alerts(event_loop, None);
@@ -2906,6 +3219,7 @@ impl App {
         match &event {
             WindowEvent::CloseRequested => {
                 self.wizard = None;
+                self.schedule_trim(Duration::from_secs(2));
                 return;
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
@@ -2937,6 +3251,7 @@ impl App {
         }
         if out.close {
             self.wizard = None;
+            self.schedule_trim(Duration::from_secs(2));
         }
     }
 
@@ -3117,7 +3432,6 @@ impl App {
         };
         for t in [
             Toast::new("demo-usb", "success", ui(l, "usb.safe"), Some("KINGSTON (E:)".into())).lasting(6000),
-            Toast::new("demo-prayer", "prayer", ui_fill(l, "prayer.toast.now", &[("name", ui(l, "prayer.maghrib")), ("time", "17:20")]), Some("Paris".into())).lasting(9000),
             renewal.lasting(12_000),
             Toast::new("demo-failed", "warning", ui_fill(l, "sysmenu.failed", &[("action", "volume")]), Some("no audio device".into())).lasting(45_000),
         ] {
@@ -3125,7 +3439,7 @@ impl App {
         }
     }
 
-    /// Events that end in a toast: failures, eject results, prayer times, AI quotas, calendar rules, revenue.
+    /// Events that end in a toast: failures, eject results, AI quotas, calendar rules.
     fn automate(&mut self, event_loop: &ActiveEventLoop, topic: &str, v: &serde_json::Value) {
         let Some(bar) = self.bars.first() else { return };
         if let Some(t) = automations::from_event(topic, v, bar.dock.widgets.data.get("usb"), self.lang) {
@@ -3143,18 +3457,13 @@ impl App {
         // The dock has the data now (it is applied after this): read it from the event.
         let data = v.get("data").cloned().unwrap_or_default();
         match id {
-            "prayer" => {
-                self.prayer_due = None;
-                return self.prayer_alerts_from(event_loop, data);
-            }
             "calendar" => return self.calendar_alerts(event_loop, Some(data)),
             _ if data.is_null() => return,
             _ => {}
         }
         let settings = bar.dock.settings.clone();
         let now = chrono::Local::now();
-        let revenue = self.automations.revenue(id, &data, &settings, self.lang, now.timestamp_millis());
-        for t in self.automations.ai(id, &data, &settings, self.lang, now).into_iter().chain(revenue) {
+        for t in self.automations.ai(id, &data, &settings, self.lang, now) {
             self.toast(event_loop, t);
         }
     }
@@ -3173,33 +3482,6 @@ impl App {
             self.runner.send(Act::Media(lucent_core::win32::media_smtc::MediaCommand::Pause));
         }
         for t in out.toasts {
-            self.toast(event_loop, t);
-        }
-    }
-
-    fn prayer_alerts(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(bar) = self.bars.first() else { return };
-        let data = bar.dock.widgets.data.provider("prayer").get("data").cloned().unwrap_or_default();
-        self.prayer_alerts_from(event_loop, data);
-    }
-
-    /// Prayer alerts due now, and a wake-up for the next one (no timer while none is set).
-    fn prayer_alerts_from(&mut self, event_loop: &ActiveEventLoop, data: serde_json::Value) {
-        let Some(bar) = self.bars.first() else { return };
-        let settings = bar.dock.settings.clone();
-        let now = chrono::Local::now();
-        let (toasts, next) = self.automations.prayer(&data, &settings, self.lang, now);
-        self.prayer_due = next.and_then(|n| (n - now).to_std().ok()).map(|d| Instant::now() + d);
-        for (t, adhan) in toasts {
-            // PrayerScheduler: the Windows notification and the chime stay silent under « Ne pas déranger ».
-            if !settings.do_not_disturb {
-                if settings.prayer.native_toasts {
-                    lucent_core::win32::notify::toast(&t.title, t.subtitle.as_deref().unwrap_or_default());
-                }
-                if settings.prayer.chime && adhan {
-                    lucent_core::win32::notify::chime();
-                }
-            }
             self.toast(event_loop, t);
         }
     }
@@ -3282,7 +3564,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.apps = list;
                 for bar in &mut self.bars {
                     for key in bar.dock.set_apps(self.apps.clone()) {
-                        match self.icon_cache.get(&key) {
+                        match self.icon_cache.get_ref(&key) {
                             Some(mips) => {
                                 let layer = bar.dock.icons.assign(&key);
                                 bar.renderer.set_icon(layer, mips);
@@ -3302,34 +3584,43 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Icon(key, mips) => {
                 self.requested.remove(&key);
                 if let Some(mips) = mips {
+                    // Only upload into windows that actually requested this icon (prevents Settings/Picker icons
+                    // from evicting dock app icons or queuing unused staging uploads on hidden Switcher).
                     for bar in &mut self.bars {
-                        let layer = bar.dock.icons.assign(&key);
-                        bar.renderer.set_icon(layer, &mips);
-                        bar.force();
+                        if bar.dock.icons.wanted(&key) {
+                            let layer = bar.dock.icons.assign(&key);
+                            bar.renderer.set_icon(layer, &mips);
+                            bar.force();
+                        }
                     }
                     if let Some(s) = &mut self.switcher {
-                        s.panel.set_icon(&key, &mips);
-                        s.panel.redraw();
+                        if s.panel.icons.wanted(&key) {
+                            s.panel.set_icon(&key, &mips);
+                            s.panel.redraw();
+                        }
                     }
                     if let Some(p) = &mut self.picker {
-                        p.panel.set_icon(&key, &mips);
-                        p.panel.redraw();
+                        if p.panel.icons.wanted(&key) {
+                            p.panel.set_icon(&key, &mips);
+                            p.panel.redraw();
+                        }
                     }
                     for p in &mut self.pinned {
-                        p.panel.set_icon(&key, &mips);
-                        p.panel.redraw();
+                        if p.panel.icons.wanted(&key) {
+                            p.panel.set_icon(&key, &mips);
+                            p.panel.redraw();
+                        }
                     }
                     if let Some(p) = &mut self.settings_panel {
-                        p.panel.set_icon(&key, &mips);
-                        p.panel.redraw();
-                    }
-                    // Tray icons that change (a counter, an animation) are a new picture each time.
-                    if self.icon_cache.len() >= 512 {
-                        self.icon_cache.clear();
+                        if p.panel.icons.wanted(&key) {
+                            p.panel.set_icon(&key, &mips);
+                            p.panel.redraw();
+                        }
                     }
                     self.icon_cache.insert(key, mips);
                 }
             }
+            UserEvent::Trim(delay) => self.schedule_trim(delay),
             UserEvent::Picture(key, pic) => {
                 self.requested.remove(&key);
                 if let Some((mips, uv)) = pic {
@@ -3338,6 +3629,17 @@ impl ApplicationHandler<UserEvent> for App {
                             is.panel.set_picture(&key, &mips, uv);
                             is.panel.redraw();
                         }
+                        return;
+                    }
+                    if key.starts_with("wpthumb:") {
+                        if let Some(p) = &mut self.settings_panel {
+                            p.panel.set_picture(&key, &mips, uv);
+                            p.panel.redraw();
+                        }
+                        if self.picture_cache.len() >= lucent_render::PICTURE_LAYERS as usize {
+                            self.picture_cache.clear();
+                        }
+                        self.picture_cache.insert(key, (mips, uv));
                         return;
                     }
                     for bar in &mut self.bars {
@@ -3372,10 +3674,43 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(t) = &self.taskbar {
                     t.explorer_restarted();
                 }
+                if let Some(w) = &self.wallpaper {
+                    w.explorer_restarted();
+                }
             }
             UserEvent::Shell(shell::Event::Foreground) => {
                 switcher::note_foreground();
                 self.watch.poke();
+                if let Some(w) = &self.wallpaper {
+                    w.poke_occlusion();
+                }
+            }
+            UserEvent::Shell(shell::Event::DisplayPower(on)) => {
+                if let Some(w) = &self.wallpaper {
+                    w.set_display_power(on);
+                }
+            }
+            UserEvent::Shell(shell::Event::SessionLocked(locked)) => {
+                if let Some(w) = &self.wallpaper {
+                    w.set_session_locked(locked);
+                }
+            }
+            UserEvent::Shell(shell::Event::Snip(mode)) => {
+                self.start_snip(mode);
+            }
+            UserEvent::SnipDone => {
+                for bar in &mut self.bars {
+                    if bar.visible() {
+                        overlay::show_no_activate(bar.hwnd);
+                        bar.force();
+                    }
+                }
+            }
+            UserEvent::WallpaperThumbsReady => {
+                self.requested.retain(|k| !k.starts_with("wpthumb:"));
+                if let Some(p) = &self.settings_panel {
+                    p.panel.redraw();
+                }
             }
             UserEvent::Watch(e) => self.on_watch(e, event_loop),
             UserEvent::Data(topic, v) if topic == "settings" => {
@@ -3385,8 +3720,6 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Ok(w) = serde_json::from_value::<Settings>(v) {
                     let mut s = self.settings.clone();
                     s.do_not_disturb = w.do_not_disturb;
-                    s.prayer.alerts = w.prayer.alerts;
-                    s.prayer.reminder_minutes = w.prayer.reminder_minutes;
                     s.start_button_image_path = w.start_button_image_path;
                     // The Start menu's switches (`Act::Flag`).
                     s.clear_mode = w.clear_mode;
@@ -3406,6 +3739,12 @@ impl ApplicationHandler<UserEvent> for App {
                     s.app_icons = w.app_icons;
                     s.game_mode = w.game_mode;
                     s.tray_pinned = w.tray_pinned;
+                    s.ping_target = w.ping_target;
+                    s.ping_host = w.ping_host;
+                    s.ping_interval = w.ping_interval;
+                    s.screenshot_copy = w.screenshot_copy;
+                    s.screenshot_save = w.screenshot_save;
+                    s.screenshot_folder = w.screenshot_folder;
                     self.all_looks_follow(&s);
                     self.apply_settings(event_loop, s, false);
                 }
@@ -3459,7 +3798,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(d) = v.as_str().and_then(picker::def) else { return };
                 let mut items = self.edit_layout();
                 let instance = format!("{}-{:x}", d.id, chrono::Utc::now().timestamp_millis());
-                let item = widgets::Item { instance, widget: d.id.into(), span: picker::span_of(picker::default_span(d)) };
+                let item = widgets::Item { instance, widget: d.id.into(), span: picker::span_of(picker::default_span(d)), width: None };
                 if d.id == "apps" { items.insert(0, item) } else { items.push(item) }
                 self.apply_layout(&items);
             }
@@ -3475,6 +3814,23 @@ impl ApplicationHandler<UserEvent> for App {
                 if key == self.ambient_key && self.ambiance.retarget(cover, Instant::now(), motion::reduced()) {
                     self.apply_ambient();
                 }
+            }
+            UserEvent::Data(topic, v) if topic == "wallpaper:library" => {
+                self.ensure_wallpaper_thumbs();
+                self.requested.retain(|k| !k.starts_with("wpthumb:"));
+                if let Some(w) = &self.wallpaper {
+                    let list = lucent_core::storage::wallpapers::list(self.host.db());
+                    w.apply(self.settings.wallpaper.clone(), list);
+                }
+                if let Some(bar) = self.bars.first_mut() {
+                    bar.dock.widgets.data.apply(&topic, v);
+                }
+                if let Some(p) = &self.settings_panel {
+                    p.panel.redraw();
+                }
+            }
+            UserEvent::Data(topic, _) if topic == "wallpaper:imported" => {
+                self.ensure_wallpaper_thumbs();
             }
             UserEvent::Data(topic, v) => {
                 if topic == "lyrics" {
@@ -3554,6 +3910,15 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(bar) = self.bars.iter().find(|b| b.hwnd.0 as isize == hwnd) else { return };
                 let p = (x as f32 / bar.scale as f32, y as f32 / bar.scale as f32);
                 let shelf = bar.dock.widgets.items.iter().any(|it| it.widget == "shelf");
+                if bar.dock.on_phone_link(p) {
+                    if let Dropped::Files(paths) = what {
+                        if !lucent_core::phone_link::is_running() {
+                            lucent_core::phone_link::start(self.sink.clone(), &self.settings.phone_link_folder);
+                        }
+                        self.runner.send(Act::PhoneLinkShareFiles(paths));
+                    }
+                    return;
+                }
                 if shelf && (matches!(what, Dropped::Text(_)) || bar.dock.on_shelf(p)) {
                     self.runner.send(Act::ShelfAdd(what));
                     return;
@@ -3632,6 +3997,18 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         Act::Toast(t) => {
                             self.toast(event_loop, t);
+                            continue;
+                        }
+                        Act::Snip(mode) => {
+                            self.start_snip(mode);
+                            continue;
+                        }
+                        Act::PhoneLinkToggle(on) => {
+                            if on {
+                                lucent_core::phone_link::start(self.sink.clone(), &self.settings.phone_link_folder);
+                            } else {
+                                lucent_core::phone_link::stop();
+                            }
                             continue;
                         }
                         a => {
@@ -3904,10 +4281,6 @@ impl ApplicationHandler<UserEvent> for App {
                 eprintln!("lucent-obsidian: island position: {e}");
             }
         }
-        if self.prayer_due.is_some_and(|d| now >= d) {
-            self.prayer_due = None;
-            self.prayer_alerts(event_loop);
-        }
         if let Some(p) = self.picker.as_mut().filter(|p| p.wake.is_some_and(|w| now >= w)) {
             p.wake = None;
             p.panel.redraw();
@@ -3941,7 +4314,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
-        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
+        let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -4015,7 +4388,7 @@ fn key_in(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyIn>
     }
 }
 
-/// Hash of everything a present shows: the glass inputs, every quad and every string.
+/// Hash of everything a present shows: the glass inputs, every quad and every string (zero heap allocation).
 fn scene_hash(glass: &GlassDraw, quads: &[lucent_render::Quad], texts: &[lucent_render::TextDraw]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4023,8 +4396,22 @@ fn scene_hash(glass: &GlassDraw, quads: &[lucent_render::Quad], texts: &[lucent_
     f(&glass.viewport);
     f(&glass.inner);
     let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    // Look and Hover are small plain structs: their Debug text covers every field.
-    format!("{:?}{:?}", glass.look, glass.hover).hash(&mut h2);
+    let l = &glass.look;
+    let fr = &l.frost;
+    f(&[
+        fr.offset, fr.gauss, fr.refraction, fr.clarity, fr.rim, fr.vibrancy, fr.tint, fr.pure,
+        l.radius, l.pad, l.dpr, l.lum, l.bulge, l.edge_dir, l.ambient_mix, l.tint_fill, l.opacity, l.blob_ext, l.reach,
+    ]);
+    fr.levels.hash(&mut h2);
+    f(&fr.tint_rgb);
+    f(&l.body);
+    for a in &l.ambient {
+        f(a);
+    }
+    l.hollow.hash(&mut h2);
+    f(&l.blob);
+    let hv = &glass.hover;
+    f(&[hv.active, hv.x, hv.vel, hv.y, hv.radius, hv.wave, hv.phase]);
     for q in quads {
         f(&q.rect);
         f(&q.shape);
@@ -4178,6 +4565,15 @@ fn main() {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    {
+        static TRIM_PROXY: std::sync::OnceLock<Mutex<EventLoopProxy<UserEvent>>> = std::sync::OnceLock::new();
+        let _ = TRIM_PROXY.set(Mutex::new(proxy.clone()));
+        lucent_core::win32::set_trim_hook(|delay| {
+            if let Some(p) = TRIM_PROXY.get() {
+                let _ = p.lock().send_event(UserEvent::Trim(delay));
+            }
+        });
+    }
     shell::start_sentinel(proxy.clone());
     let watch = watch::start(proxy.clone());
     let (wake, wake_rx) = mpsc::channel();
@@ -4235,7 +4631,9 @@ fn main() {
         bars: Vec::new(),
         gpus: Vec::new(),
         apps: Vec::new(),
-        icon_cache: HashMap::new(),
+        icon_cache: lucent_core::lru::LruCache::new(96),
+        trim_due: Some(Instant::now() + Duration::from_secs(8)),
+        idle_trim_due: Instant::now() + Duration::from_secs(300),
         picture_cache: HashMap::new(),
         anims: HashMap::new(),
         pictures,
@@ -4272,7 +4670,6 @@ fn main() {
         settings_save: None,
         wizard: None,
         automations,
-        prayer_due: None,
         calendar_due: None,
         install: None,
         start_list: db_start_pins.clone(),
@@ -4286,6 +4683,8 @@ fn main() {
         ambient_key: String::new(),
         ambiance: Default::default(),
         ambient_cover_due: None,
+        wallpaper: None,
+        wallpaper_monitors: Vec::new(),
     };
     let _ = event_loop.run_app(&mut app);
     // Every way out of the loop gives the taskbar back (TaskbarGuard's Drop; idempotent after `quit`).

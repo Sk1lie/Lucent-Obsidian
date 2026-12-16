@@ -371,6 +371,22 @@ fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option
     if bytes.is_empty() {
         return None;
     }
+    // Downscale oversized album art (players often hand over 1000–3000 px covers, 0.5–4 MB raw) to <= 256 px
+    // before base64-encoding and keeping in MediaState/DataHub/Island copies.
+    if bytes.len() > 64 * 1024 {
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            if img.width() > 256 || img.height() > 256 {
+                let small = img.thumbnail(256, 256);
+                let mut png = std::io::Cursor::new(Vec::new());
+                if small.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                    let out = png.into_inner();
+                    if out.len() < bytes.len() {
+                        return Some(format!("data:image/png;base64,{}", STANDARD.encode(out)));
+                    }
+                }
+            }
+        }
+    }
     // Unknown bytes keep the old default: WebView2 sniffs the real type of an <img> data URL anyway.
     let mime = image_mime(&bytes)
         .map(str::to_string)
@@ -541,9 +557,15 @@ fn unix_ms(universal_time: i64) -> i64 {
 
 /// Seek bar click: move the presented session to `position_ms`.
 pub fn seek(position_ms: i64) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
     }
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
     let (session, _) = choose_session(&manager).ok_or("nothing is playing")?;
     let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);

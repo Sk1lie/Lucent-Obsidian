@@ -7,13 +7,12 @@ use std::time::Duration;
 
 /// Units of each currency for 1 EUR (EUR itself included).
 pub async fn fetch() -> Result<HashMap<String, f64>, String> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+    let res = super::api_poller::CLIENT
+        .get("https://api.frankfurter.dev/v1/latest?base=EUR")
         .timeout(Duration::from_secs(12))
-        .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
-        .build()
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let res = client.get("https://api.frankfurter.dev/v1/latest?base=EUR").send().await.map_err(|e| e.to_string())?;
     let v: serde_json::Value = res.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
     let mut out: HashMap<String, f64> = v
         .get("rates")

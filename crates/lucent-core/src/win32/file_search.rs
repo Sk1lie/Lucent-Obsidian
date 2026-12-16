@@ -23,20 +23,39 @@ pub struct FileHit {
 
 struct Entry {
     folded: String,
-    hit: FileHit,
+    path: String,
+    is_dir: bool,
+}
+
+impl Entry {
+    fn to_hit(&self) -> FileHit {
+        let name = self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path).to_string();
+        FileHit { name, path: self.path.clone(), is_dir: self.is_dir }
+    }
 }
 
 struct Index {
     built: Option<Instant>,
+    last_used: Option<Instant>,
     building: bool,
     entries: Vec<Entry>,
 }
 
-static INDEX: Mutex<Index> = Mutex::new(Index { built: None, building: false, entries: Vec::new() });
+static INDEX: Mutex<Index> = Mutex::new(Index { built: None, last_used: None, building: false, entries: Vec::new() });
 
-const MAX_ENTRIES: usize = 200_000;
+const MAX_ENTRIES: usize = 60_000;
 const MAX_DEPTH: usize = 8;
 const FRESH: Duration = Duration::from_secs(600);
+
+/// Drop the in-memory file index if it has not been queried for at least `idle`.
+pub fn clear_if_idle(idle: Duration) {
+    if let Ok(mut i) = INDEX.lock() {
+        if !i.entries.is_empty() && !i.building && i.last_used.is_none_or(|t| t.elapsed() >= idle) {
+            i.entries = Vec::new();
+            i.built = None;
+        }
+    }
+}
 
 fn roots() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return Vec::new() };
@@ -77,7 +96,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Entry>) {
             continue;
         }
         let path = e.path();
-        out.push(Entry { folded: fold(&name), hit: FileHit { name: name.clone(), path: path.to_string_lossy().into_owned(), is_dir } });
+        out.push(Entry { folded: fold(&name), path: path.to_string_lossy().into_owned(), is_dir });
         if is_dir {
             walk(&path, depth + 1, out);
         }
@@ -89,11 +108,13 @@ fn build() {
     for r in roots() {
         walk(&r, 0, &mut entries);
     }
+    entries.shrink_to_fit();
     if let Ok(mut i) = INDEX.lock() {
         i.entries = entries;
         i.built = Some(Instant::now());
         i.building = false;
     }
+    super::request_trim(Duration::from_secs(2));
 }
 
 /// Rank: whole name, then name start, then a word start, then anywhere; shorter names first within a rank.
@@ -114,9 +135,9 @@ fn rank(name: &str, q: &str) -> Option<(u8, usize)> {
 }
 
 fn best(entries: &[Entry], q: &str, limit: usize) -> Vec<FileHit> {
-    let mut hits: Vec<((u8, usize), &FileHit)> = entries.iter().filter_map(|e| rank(&e.folded, q).map(|k| (k, &e.hit))).collect();
+    let mut hits: Vec<((u8, usize), &Entry)> = entries.iter().filter_map(|e| rank(&e.folded, q).map(|k| (k, e))).collect();
     hits.sort_by_key(|(k, _)| *k);
-    hits.into_iter().take(limit).map(|(_, h)| h.clone()).collect()
+    hits.into_iter().take(limit).map(|(_, e)| e.to_hit()).collect()
 }
 
 /// The best `limit` files and folders whose name contains the query (3 letters at least). Empty while the first
@@ -127,6 +148,7 @@ pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
         return Vec::new();
     }
     let Ok(mut i) = INDEX.lock() else { return Vec::new() };
+    i.last_used = Some(Instant::now());
     if !i.building && i.built.is_none_or(|t| t.elapsed() > FRESH) {
         i.building = true;
         let _ = std::thread::Builder::new().name("lucent-files".into()).spawn(build);
@@ -139,7 +161,7 @@ mod tests {
     use super::*;
 
     fn e(name: &str) -> Entry {
-        Entry { folded: fold(name), hit: FileHit { name: name.into(), path: format!(r"C:\{name}"), is_dir: false } }
+        Entry { folded: fold(name), path: format!(r"C:\{name}"), is_dir: false }
     }
 
     #[test]

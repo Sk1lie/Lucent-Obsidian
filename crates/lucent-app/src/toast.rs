@@ -18,7 +18,7 @@ use winit::window::WindowId;
 
 use crate::panel::{Frame, Panel, Style};
 use crate::ui::paint::Align;
-use crate::ui::theme::{oklch, rgba};
+use crate::ui::theme::rgba;
 use crate::widgets::Act;
 use crate::widgets::data::Data;
 use crate::widgets::ui::{AMBER, glyph, inside};
@@ -86,9 +86,7 @@ fn kind_mark(kind: Option<&str>, accent: Rgba) -> (char, Rgba) {
     match kind.unwrap_or("system") {
         "calendar" => (glyph::CALENDAR, rgba(0xEF, 0x44, 0x44, 1.0)),
         "ai" => (glyph::PULSE, rgba(0xD9, 0x77, 0x57, 1.0)),
-        "revenue" => (glyph::UP, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "renewal" => (glyph::REFRESH, AMBER),
-        "prayer" => (glyph::MOON, oklch(0.80, 0.12, 85.0, 1.0)),
         "success" => (glyph::CHECK, rgba(0x22, 0xC5, 0x5E, 1.0)),
         "warning" => (glyph::WARNING, AMBER),
         _ => (glyph::BELL, accent),

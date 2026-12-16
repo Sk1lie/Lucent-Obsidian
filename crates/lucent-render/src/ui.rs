@@ -9,10 +9,10 @@ pub const ICON_SIZE: u32 = 64;
 pub const ICON_MIPS: u32 = 7;
 /// Layers in the icon array (the dock's icon cache never holds more).
 pub const ICON_LAYERS: u32 = 64;
-/// Widget pictures (album art, the image frame): square layers with a full mip chain.
+/// Widget pictures (album art, image frames, wallpaper gallery thumbnails): square layers with a full mip chain.
 pub const PICTURE_SIZE: u32 = 256;
 pub const PICTURE_MIPS: u32 = 9;
-pub const PICTURE_LAYERS: u32 = 4;
+pub const PICTURE_LAYERS: u32 = 16;
 /// No clipping.
 pub const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
 
@@ -127,39 +127,20 @@ struct Globals {
     _pad: [f32; 2],
 }
 
-pub(crate) struct UiPipeline {
+use std::sync::Arc;
+
+/// Device-level UI resources shared across every `GlassRenderer` on the same `Gpu` (one shader compile, one pipeline,
+/// one sampler, and 1×1 transparent placeholder textures for windows that never upload icons / pictures / media).
+pub(crate) struct UiShared {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    globals: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    capacity: usize,
-    icons: wgpu::Texture,
-    icons_view: wgpu::TextureView,
-    media: wgpu::Texture,
-    media_view: wgpu::TextureView,
-    pictures: wgpu::Texture,
-    pictures_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    group: wgpu::BindGroup,
-    count: u32,
+    dummy_2d: wgpu::TextureView,
+    dummy_array: wgpu::TextureView,
 }
 
-fn tex2d(device: &wgpu::Device, w: u32, h: u32, layers: u32, mips: u32, label: &str) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
-        mip_level_count: mips,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    })
-}
-
-impl UiPipeline {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> UiPipeline {
+impl UiShared {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> UiShared {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ui.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()) });
         let tex_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -205,21 +186,6 @@ impl UiPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ui globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let capacity = 64;
-        let instances = Self::instance_buffer(device, capacity);
-        let icons = tex2d(device, ICON_SIZE, ICON_SIZE, ICON_LAYERS, ICON_MIPS, "dock icons");
-        let icons_view = icons.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let media = tex2d(device, 1, 1, 1, 1, "start media");
-        queue.write_texture(media.as_image_copy(), &[0; 4], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
-        let media_view = media.create_view(&wgpu::TextureViewDescriptor::default());
-        let pictures = tex2d(device, PICTURE_SIZE, PICTURE_SIZE, PICTURE_LAYERS, PICTURE_MIPS, "widget pictures");
-        let pictures_view = pictures.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui trilinear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -227,8 +193,56 @@ impl UiPipeline {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let group = Self::bind_group(device, &layout, &globals, &icons_view, &media_view, &pictures_view, &sampler);
-        UiPipeline { pipeline, layout, globals, instances, capacity, icons, icons_view, media, media_view, pictures, pictures_view, sampler, group, count: 0 }
+        let d2d = tex2d(device, 1, 1, 1, 1, "ui dummy 2d");
+        queue.write_texture(d2d.as_image_copy(), &[0; 4], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let dummy_2d = d2d.create_view(&wgpu::TextureViewDescriptor::default());
+        let darr = tex2d(device, 1, 1, 1, 1, "ui dummy array");
+        queue.write_texture(darr.as_image_copy(), &[0; 4], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let dummy_array = darr.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        UiShared { pipeline, layout, sampler, dummy_2d, dummy_array }
+    }
+}
+
+pub(crate) struct UiPipeline {
+    shared: Arc<UiShared>,
+    globals: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    capacity: usize,
+    /// Allocated lazily on the first `set_icon`: Toasts, Wizard, Floaters and Island never pay the ~4 MB array.
+    icons: Option<(wgpu::Texture, wgpu::TextureView)>,
+    media: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Allocated lazily on the first `set_picture`: Switcher, Settings, Wizard, Toasts and Floaters never pay ~2 MB.
+    pictures: Option<(wgpu::Texture, wgpu::TextureView)>,
+    group: wgpu::BindGroup,
+    count: u32,
+}
+
+fn tex2d(device: &wgpu::Device, w: u32, h: u32, layers: u32, mips: u32, label: &str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+impl UiPipeline {
+    pub(crate) fn new(device: &wgpu::Device, shared: Arc<UiShared>) -> UiPipeline {
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let capacity = 32;
+        let instances = Self::instance_buffer(device, capacity);
+        let group = Self::bind_group(device, &shared, &globals, None, None, None);
+        UiPipeline { shared, globals, instances, capacity, icons: None, media: None, pictures: None, group, count: 0 }
     }
 
     fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -240,29 +254,57 @@ impl UiPipeline {
         })
     }
 
-    fn bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, icons: &wgpu::TextureView, media: &wgpu::TextureView, pictures: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+    fn bind_group(
+        device: &wgpu::Device,
+        shared: &UiShared,
+        globals: &wgpu::Buffer,
+        icons: Option<&wgpu::TextureView>,
+        media: Option<&wgpu::TextureView>,
+        pictures: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui"),
-            layout,
+            layout: &shared.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(icons) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(media) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pictures) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(icons.unwrap_or(&shared.dummy_array)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(media.unwrap_or(&shared.dummy_2d)) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&shared.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pictures.unwrap_or(&shared.dummy_array)) },
             ],
         })
     }
 
+    fn rebuild_group(&mut self, device: &wgpu::Device) {
+        self.group = Self::bind_group(
+            device,
+            &self.shared,
+            &self.globals,
+            self.icons.as_ref().map(|(_, v)| v),
+            self.media.as_ref().map(|(_, v)| v),
+            self.pictures.as_ref().map(|(_, v)| v),
+        );
+    }
+
     /// One icon layer: `mips[k]` = premultiplied RGBA8 rows of `ICON_SIZE >> k` px.
-    pub(crate) fn set_icon(&self, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+    pub(crate) fn set_icon(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+        if layer >= ICON_LAYERS {
+            return;
+        }
+        if self.icons.is_none() {
+            let tex = tex2d(device, ICON_SIZE, ICON_SIZE, ICON_LAYERS, ICON_MIPS, "dock icons");
+            let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+            self.icons = Some((tex, view));
+            self.rebuild_group(device);
+        }
+        let tex = &self.icons.as_ref().expect("icons").0;
         for (level, pixels) in mips.iter().enumerate().take(ICON_MIPS as usize) {
             let edge = (ICON_SIZE >> level).max(1);
-            if pixels.len() != (edge * edge * 4) as usize || layer >= ICON_LAYERS {
+            if pixels.len() != (edge * edge * 4) as usize {
                 return;
             }
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.icons, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
                 pixels,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(edge * 4), rows_per_image: Some(edge) },
                 wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
@@ -271,14 +313,24 @@ impl UiPipeline {
     }
 
     /// One picture layer: `mips[k]` = premultiplied RGBA8 rows of `PICTURE_SIZE >> k` px.
-    pub(crate) fn set_picture(&self, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+    pub(crate) fn set_picture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: u32, mips: &[Vec<u8>]) {
+        if layer >= PICTURE_LAYERS {
+            return;
+        }
+        if self.pictures.is_none() {
+            let tex = tex2d(device, PICTURE_SIZE, PICTURE_SIZE, PICTURE_LAYERS, PICTURE_MIPS, "widget pictures");
+            let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+            self.pictures = Some((tex, view));
+            self.rebuild_group(device);
+        }
+        let tex = &self.pictures.as_ref().expect("pictures").0;
         for (level, pixels) in mips.iter().enumerate().take(PICTURE_MIPS as usize) {
             let edge = (PICTURE_SIZE >> level).max(1);
-            if pixels.len() != (edge * edge * 4) as usize || layer >= PICTURE_LAYERS {
+            if pixels.len() != (edge * edge * 4) as usize {
                 return;
             }
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.pictures, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, aspect: wgpu::TextureAspect::All },
                 pixels,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(edge * 4), rows_per_image: Some(edge) },
                 wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
@@ -291,12 +343,14 @@ impl UiPipeline {
         if w == 0 || h == 0 || pixels.len() != (w * h * 4) as usize {
             return;
         }
-        if (self.media.width(), self.media.height()) != (w, h) {
-            self.media = tex2d(device, w, h, 1, 1, "start media");
-            self.media_view = self.media.create_view(&wgpu::TextureViewDescriptor::default());
-            self.group = Self::bind_group(device, &self.layout, &self.globals, &self.icons_view, &self.media_view, &self.pictures_view, &self.sampler);
+        if self.media.as_ref().is_none_or(|(t, _)| (t.width(), t.height()) != (w, h)) {
+            let tex = tex2d(device, w, h, 1, 1, "start media");
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.media = Some((tex, view));
+            self.rebuild_group(device);
         }
-        queue.write_texture(self.media.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        let tex = &self.media.as_ref().expect("media").0;
+        queue.write_texture(tex.as_image_copy(), pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
     }
 
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: [f32; 2], quads: &[Quad]) {
@@ -316,7 +370,7 @@ impl UiPipeline {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.shared.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..(self.count as u64 * std::mem::size_of::<Quad>() as u64)));
         pass.draw(0..4, range);

@@ -29,8 +29,9 @@ use super::genie::{Rf, Shape, Style, layout, opacity};
 
 /// `PW_RENDERFULLCONTENT`: also captures DirectX / Chromium / UWP content (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
-/// Snapshots kept for a later restore (8 MB each at 1080p).
-const CACHE: usize = 4;
+/// Snapshots kept for a later restore (bounded by both count and total bytes).
+const CACHE: usize = 2;
+const MAX_CACHE_BYTES: usize = 24 << 20;
 
 /// One mip level: BGRA, opaque, top-down.
 struct Level {
@@ -51,6 +52,10 @@ impl Snap {
             levels.push(next);
         }
         Snap { levels }
+    }
+
+    fn bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.px.len() * std::mem::size_of::<u32>()).sum()
     }
 
     /// Same size (within 10 %) as the window frame `win`: a picture of a resized window is not reused.
@@ -109,21 +114,43 @@ fn mix(a: u32, b: u32, f: u32) -> u32 {
 
 static SNAPS: Lazy<Mutex<Vec<(isize, Arc<Snap>)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
+fn prune_snaps(cache: &mut Vec<(isize, Arc<Snap>)>) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+    cache.retain(|(h, _)| {
+        let hwnd = HWND(*h as *mut core::ffi::c_void);
+        unsafe { IsWindow(Some(hwnd)).as_bool() && IsIconic(hwnd).as_bool() }
+    });
+}
+
+pub fn clear_cache() {
+    let mut cache = SNAPS.lock();
+    cache.clear();
+    cache.shrink_to_fit();
+}
+
 pub fn remember(hwnd: HWND, snap: Arc<Snap>) {
     let mut cache = SNAPS.lock();
+    prune_snaps(&mut cache);
     cache.retain(|(h, _)| *h != hwnd.0 as isize);
-    cache.push((hwnd.0 as isize, snap));
-    if cache.len() > CACHE {
+    if snap.bytes() <= MAX_CACHE_BYTES {
+        cache.push((hwnd.0 as isize, snap));
+    }
+    while cache.len() > CACHE || cache.iter().map(|(_, s)| s.bytes()).sum::<usize>() > MAX_CACHE_BYTES {
+        if cache.len() <= 1 && cache.first().is_some_and(|(_, s)| s.bytes() <= MAX_CACHE_BYTES) {
+            break;
+        }
         cache.remove(0);
     }
 }
 
 /// The picture taken when `hwnd` was minimized, if its size is still close to `win` (else the window
-/// was resized meanwhile and the picture would be wrong).
+/// was resized meanwhile and the picture would be wrong). Consumes the entry so restored windows never linger in RAM.
 pub fn recall(hwnd: HWND, win: Rf) -> Option<Arc<Snap>> {
-    let cache = SNAPS.lock();
-    let (_, snap) = cache.iter().find(|(h, _)| *h == hwnd.0 as isize)?;
-    snap.fits(win).then(|| snap.clone())
+    let mut cache = SNAPS.lock();
+    let pos = cache.iter().position(|(h, _)| *h == hwnd.0 as isize);
+    let snap = pos.map(|i| cache.remove(i).1);
+    prune_snaps(&mut cache);
+    snap.filter(|s| s.fits(win))
 }
 
 /// Screen rows the funnel covers at this frame: (top, bottom), `None` when thinner than half a pixel.
@@ -254,6 +281,8 @@ fn capture_with(hwnd: HWND, vis: Rf, screen_ok: bool) -> Option<Arc<Snap>> {
         let start = ((oy + row) * ww + ox) as usize;
         px.extend(full[start..start + sw as usize].iter().map(|p| p | 0xFF00_0000));
     }
+    // Release the GDI DIB before allocating the mip chain (saves up to ~33 MB peak at 4K).
+    drop(dib);
     Some(Arc::new(Snap::new(sw as usize, sh as usize, px)))
 }
 

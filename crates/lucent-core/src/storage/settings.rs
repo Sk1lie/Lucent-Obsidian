@@ -5,6 +5,47 @@ use serde::{Deserialize, Serialize};
 
 use super::db::Db;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WallpaperSettings {
+    pub enabled: bool,
+    /// `"clone"` (one wallpaper shared across all monitors, single video decoder) | `"per_monitor"`
+    pub multi_monitor_mode: String,
+    /// Active wallpaper ID for `"clone"` mode (e.g. `"builtin:obsidian-liquid"` or `"wp-..."`).
+    pub active_id: Option<String>,
+    /// Monitor key (`"0"`, `"1"`, … or device name) -> wallpaper ID for `"per_monitor"` mode.
+    pub per_monitor: std::collections::BTreeMap<String, String>,
+    /// `"cover"` | `"contain"` | `"stretch"`
+    pub fit: String,
+    /// Shader FPS cap: `15` | `30` | `60` | `0` (Native / VSync).
+    pub fps_limit: u32,
+    /// Pause rendering/decoding on each monitor independently when covered by opaque windows.
+    pub pause_on_occluded: bool,
+    /// Release video decoders, RAM streams, and GPU buffers during Game Mode.
+    pub deep_unload_on_game: bool,
+    /// Pause wallpapers while running on laptop battery.
+    pub pause_on_battery: bool,
+    /// Buffer lightweight videos (<= 64 MB) in RAM for zero disk I/O during loop playback.
+    pub ram_buffer_light_videos: bool,
+}
+
+impl Default for WallpaperSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            multi_monitor_mode: "clone".into(),
+            active_id: Some("builtin:obsidian-liquid".into()),
+            per_monitor: std::collections::BTreeMap::new(),
+            fit: "cover".into(),
+            fps_limit: 60,
+            pause_on_occluded: true,
+            deep_unload_on_game: true,
+            pause_on_battery: true,
+            ram_buffer_light_videos: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PreMeetingRule {
@@ -34,18 +75,6 @@ impl Default for AiLimitRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct RevenueRule {
-    pub enabled: bool,
-    pub milestones: Vec<f64>,
-}
-impl Default for RevenueRule {
-    fn default() -> Self {
-        Self { enabled: true, milestones: vec![1000.0, 3000.0, 5000.0, 10000.0] }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
 pub struct RenewalRule {
     pub enabled: bool,
     pub hours: f64,
@@ -66,7 +95,6 @@ impl Default for RenewalRule {
 pub struct Automations {
     pub pre_meeting_pause: PreMeetingRule,
     pub ai_limit_warning: AiLimitRule,
-    pub revenue_milestone: RevenueRule,
     pub renewal_reminder: RenewalRule,
 }
 
@@ -80,21 +108,10 @@ pub struct WorldClock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderConfig {
-    pub leetcode_username: String,
-    pub github_username: String,
-    pub x_username: String,
-    pub youtube_channel_id: String,
-    pub instagram_user_id: String,
-    pub tiktok_username: String,
-    pub gmail_address: String,
-    pub api_counter_url: String,
-    pub api_counter_json_path: String,
-    pub api_counter_label: String,
     pub weather_latitude: f64,
     pub weather_longitude: f64,
     pub weather_city: String,
     pub weather_fahrenheit: bool,
-    pub revenue_goal: f64,
     pub deepseek_budget: f64,
     pub grok_budget: f64,
     /// Read Gemini CLI / Codex CLI credentials from the user's profile when no token is set.
@@ -104,66 +121,14 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            leetcode_username: String::new(),
-            github_username: String::new(),
-            x_username: String::new(),
-            youtube_channel_id: String::new(),
-            instagram_user_id: String::new(),
-            tiktok_username: String::new(),
-            gmail_address: String::new(),
-            api_counter_url: String::new(),
-            api_counter_json_path: String::new(),
-            api_counter_label: "API calls".into(),
             weather_latitude: 40.7128,
             weather_longitude: -74.0060,
             weather_city: "New York".into(),
             weather_fahrenheit: true,
-            revenue_goal: 15000.0,
             deepseek_budget: 50.0,
             grok_budget: 50.0,
             use_local_cli_credentials: false,
             poll_minutes: 5,
-        }
-    }
-}
-
-/// « Heures de prière »: where the timetable comes from and which prayers ring.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default, rename_all = "camelCase")]
-pub struct PrayerConfig {
-    /// "mawaqit" (a mosque's own timetable) | "city" (Aladhan astronomical calculation).
-    pub source: String,
-    pub mosque_slug: String,
-    pub mosque_name: String,
-    pub city: String,
-    pub latitude: f64,
-    pub longitude: f64,
-    /// Aladhan method id: 3 MWL (default), 12 UOIF France, 2 ISNA, 4 Umm al-Qura, 17 JAKIM Malaysia.
-    pub method: u32,
-    /// Reminder before the adhan: 0 (off), 5, 10 or 15 minutes.
-    pub reminder_minutes: u32,
-    /// Prayers that notify: fajr, sunrise, dhuhr, asr, maghrib, isha.
-    pub alerts: Vec<String>,
-    pub chime: bool,
-    pub native_toasts: bool,
-    /// Official JAKIM zone (« SGR01 »): with method 17, the timetable comes from JAKIM's e-Solat instead of Aladhan.
-    pub jakim_zone: String,
-}
-impl Default for PrayerConfig {
-    fn default() -> Self {
-        Self {
-            source: "city".into(),
-            mosque_slug: String::new(),
-            mosque_name: String::new(),
-            city: String::new(),
-            latitude: 0.0,
-            longitude: 0.0,
-            method: 3,
-            reminder_minutes: 10,
-            alerts: ["fajr", "dhuhr", "asr", "maghrib", "isha"].map(String::from).to_vec(),
-            chime: true,
-            native_toasts: true,
-            jakim_zone: String::new(),
         }
     }
 }
@@ -351,10 +316,30 @@ pub struct Settings {
     pub schema: u32,
     pub pomodoro_focus_minutes: u32,
     pub pomodoro_break_minutes: u32,
+    /// Ping widget target: `"1.1.1.1"` | `"8.8.8.8"` | `"gateway"` | `"custom"`.
+    pub ping_target: String,
+    /// Ping widget custom host (IPv4 or hostname).
+    pub ping_host: String,
+    /// Ping widget sampling interval in seconds (`1` | `2` | `5`, default `1`).
+    pub ping_interval: u32,
+    /// Screenshot widget: copy captured image to clipboard (default `true`).
+    pub screenshot_copy: bool,
+    /// Screenshot widget: save captured image to `screenshot_folder` (default `true`).
+    pub screenshot_save: bool,
+    /// Screenshot widget: destination folder (blank = `Pictures\Screenshots`).
+    pub screenshot_folder: String,
+    /// Screenshot widget: global hotkey preset for Region capture (`""` = off).
+    pub screenshot_hotkey: String,
+    /// Screenshot widget: global hotkey preset for OCR (`""` = off).
+    pub screenshot_ocr_hotkey: String,
+    /// Screenshot widget: global hotkey preset for Eyedropper (`""` = off).
+    pub screenshot_picker_hotkey: String,
+    /// Phone Link incoming files folder (blank = `Downloads\Lucent`).
+    pub phone_link_folder: String,
     pub world_clocks: Vec<WorldClock>,
     pub automations: Automations,
     pub providers: ProviderConfig,
-    pub prayer: PrayerConfig,
+    pub wallpaper: WallpaperSettings,
 }
 
 impl Default for WorldClock {
@@ -445,6 +430,16 @@ impl Default for Settings {
             schema: SCHEMA,
             pomodoro_focus_minutes: 25,
             pomodoro_break_minutes: 5,
+            ping_target: "1.1.1.1".into(),
+            ping_host: String::new(),
+            ping_interval: 1,
+            screenshot_copy: true,
+            screenshot_save: true,
+            screenshot_folder: String::new(),
+            screenshot_hotkey: String::new(),
+            screenshot_ocr_hotkey: String::new(),
+            screenshot_picker_hotkey: String::new(),
+            phone_link_folder: String::new(),
             world_clocks: vec![
                 WorldClock { label: "NYC".into(), time_zone: "America/New_York".into() },
                 WorldClock { label: "LDN".into(), time_zone: "Europe/London".into() },
@@ -452,7 +447,7 @@ impl Default for Settings {
             ],
             automations: Automations::default(),
             providers: ProviderConfig::default(),
-            prayer: PrayerConfig::default(),
+            wallpaper: WallpaperSettings::default(),
         }
     }
 }
@@ -551,6 +546,7 @@ impl Settings {
         settings.dock_radius = if settings.dock_radius.is_finite() { settings.dock_radius.clamp(8.0, 34.0) } else { 22.0 };
         settings.glass_refraction = if settings.glass_refraction.is_finite() { settings.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
         settings.minimized_opacity = if settings.minimized_opacity.is_finite() { settings.minimized_opacity.clamp(0.2, 1.0) } else { DEFAULT_MINIMIZED_OPACITY };
+        settings.ping_interval = crate::win32::ping::normalize_interval(settings.ping_interval);
         settings.cap_custom_css();
         settings.dock_offset = if settings.dock_offset.is_finite() { settings.dock_offset.clamp(0.0, MAX_DRAG_OFFSET) } else { DEFAULT_DOCK_OFFSET };
         if !matches!(settings.time_format.as_str(), "12h" | "24h") {

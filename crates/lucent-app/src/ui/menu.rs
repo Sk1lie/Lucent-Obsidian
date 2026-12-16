@@ -21,6 +21,20 @@ pub enum Action {
     Quit,
     /// « Retirer <widget> » (Lucent's widget menu): the widget melts out of the bar.
     RemoveWidget,
+    /// Toggle this widget in the multi-widget width selection.
+    ToggleWidgetSelect,
+    /// Apply this widget's width to every selected widget.
+    EqualizeWidgetWidths,
+    /// Clear the multi-widget selection.
+    ClearWidgetSelection,
+    /// Reset a manually resized widget (or all selected widgets) back to default width.
+    ResetWidgetWidth,
+    /// Resize widget via context menu (1×1 / 2×1 / 3×1).
+    WidgetSpan1,
+    WidgetSpan2,
+    WidgetSpan3,
+    /// Interactive pixel width slider + `−`/`+` buttons inside the widget context menu.
+    WidgetWidth,
     /// « Verrouiller les widgets » / « Déverrouiller »: no dragging, resizing or removing.
     LockWidgets,
     /// Start button: pick a picture or GIF for it, or go back to the Lucent mark.
@@ -98,6 +112,7 @@ pub enum Target {
 }
 
 pub const ROW_H: f32 = 28.0;
+pub const WIDTH_ROW_H: f32 = 50.0;
 pub const PAD_Y: f32 = 6.0;
 pub const ROW_INSET: f32 = 6.0;
 pub const SEP_H: f32 = 9.0;
@@ -127,6 +142,10 @@ impl Action {
             Action::Settings => "settings",
             Action::Quit => "power",
             Action::RemoveWidget => "trash-2",
+            Action::ToggleWidgetSelect => "layout-grid",
+            Action::EqualizeWidgetWidths => "layout-grid",
+            Action::ClearWidgetSelection => "x",
+            Action::ResetWidgetWidth => "undo-2",
             Action::LockWidgets => "lock",
             Action::StartPicture => "image-plus",
             Action::StartPictureReset => "image",
@@ -142,7 +161,7 @@ impl Action {
             Action::Sleep => "moon",
             Action::Restart | Action::RestartConfirm => "rotate-cw",
             Action::Shutdown | Action::ShutdownConfirm => "power",
-            Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight | Action::StartSquare | Action::StartCircle | Action::StartOval => return None,
+            Action::PosBottom | Action::PosTop | Action::PosLeft | Action::PosRight | Action::StartSquare | Action::StartCircle | Action::StartOval | Action::WidgetSpan1 | Action::WidgetSpan2 | Action::WidgetSpan3 | Action::WidgetWidth => return None,
         })
     }
 }
@@ -193,9 +212,29 @@ pub fn app_entries_with(lang: Lang, windows: usize, can_launch: bool, pinned: bo
     e
 }
 
+/// Interactive width slider state embedded in a widget's context menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidthControl {
+    pub min: f32,
+    pub max: f32,
+    pub value: f32,
+    pub count: usize,
+}
+
+/// Selection and sizing state of a right-clicked widget for building its menu.
+#[derive(Clone, Copy, Default)]
+pub struct WidgetMenuState {
+    pub resizable: bool,
+    pub custom_width: bool,
+    pub selected: bool,
+    pub selected_count: usize,
+    pub sizes: &'static [&'static str],
+    pub current_size: &'static str,
+}
+
 /// On a widget (Lucent's « Retirer Cadre image » menu): remove it, then the bar's own entries.
 /// `frame`: an Image widget (Some), with a picture file it can float (true).
-pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locked: bool) -> Vec<Entry> {
+pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locked: bool, state: WidgetMenuState) -> Vec<Entry> {
     let mut e = Vec::new();
     if let Some(has_file) = frame {
         e.push(entry(Action::FramePicture, i18n::ui(lang, "menu.framePicture"), '\u{EB9F}', true, false));
@@ -204,7 +243,106 @@ pub fn widget_entries(lang: Lang, name: &'static str, frame: Option<bool>, locke
         }
     }
     if !locked {
-        e.push(entry(Action::RemoveWidget, name, '\u{E74D}', true, frame.is_some()));
+        let mut added_size_group = false;
+        let span_choices: Vec<(Action, &'static str, &'static str)> = state
+            .sizes
+            .iter()
+            .filter_map(|&s| match s {
+                "1x1" => Some((Action::WidgetSpan1, "1x1", "1×1")),
+                "2x1" => Some((Action::WidgetSpan2, "2x1", "2×1")),
+                "3x1" => Some((Action::WidgetSpan3, "3x1", "3×1")),
+                _ => None,
+            })
+            .collect();
+        if span_choices.len() > 1 {
+            let prefix = match lang {
+                Lang::Ru => "Размер",
+                Lang::Uk => "Розмір",
+                Lang::Fr => "Taille",
+                _ => "Size",
+            };
+            for (i, (act, raw, disp)) in span_choices.into_iter().enumerate() {
+                let checked = state.current_size == raw && !state.custom_width;
+                let label = intern(format!("{prefix} {disp}"));
+                e.push(entry(act, label, if checked { '\u{E73E}' } else { ' ' }, true, i == 0 && frame.is_some()));
+            }
+            added_size_group = true;
+        }
+        let multi = state.selected && state.selected_count >= 2;
+        if state.resizable {
+            let width_label = if multi {
+                let n = state.selected_count;
+                intern(match lang {
+                    Lang::Ru => format!("Ширина ({n} шт.)"),
+                    Lang::Uk => format!("Ширина ({n} шт.)"),
+                    Lang::Fr => format!("Largeur ({n})"),
+                    _ => format!("Width ({n})"),
+                })
+            } else {
+                match lang {
+                    Lang::Ru | Lang::Uk => "Ширина",
+                    Lang::Fr => "Largeur",
+                    _ => "Width",
+                }
+            };
+            e.push(entry(Action::WidgetWidth, width_label, ' ', true, frame.is_some() && !added_size_group));
+            if !multi && state.custom_width {
+                let label = match lang {
+                    Lang::Ru => "Сбросить ширину",
+                    Lang::Uk => "Скинути ширину",
+                    Lang::Fr => "Réinitialiser la largeur",
+                    _ => "Reset width",
+                };
+                e.push(entry(Action::ResetWidgetWidth, label, '\u{E72C}', true, false));
+            }
+            added_size_group = true;
+            let sel_label = match (lang, state.selected) {
+                (Lang::Ru, false) => "Выбрать для ширины (Ctrl+клик)",
+                (Lang::Ru, true) => "Убрать из выбора",
+                (Lang::Uk, false) => "Вибрати для ширини (Ctrl+клік)",
+                (Lang::Uk, true) => "Прибрати з вибору",
+                (Lang::Fr, false) => "Sélectionner (Ctrl+clic)",
+                (Lang::Fr, true) => "Retirer de la sélection",
+                (_, false) => "Select for width (Ctrl+click)",
+                (_, true) => "Deselect widget",
+            };
+            e.push(entry(Action::ToggleWidgetSelect, sel_label, if state.selected { '\u{E73E}' } else { '\u{E762}' }, true, true));
+        }
+        if multi {
+            let n = state.selected_count;
+            let eq_label = intern(match lang {
+                Lang::Ru => format!("Одинаковая ширина ({n} шт.)"),
+                Lang::Uk => format!("Однакова ширина ({n} шт.)"),
+                Lang::Fr => format!("Même largeur ({n})"),
+                _ => format!("Match width ({n})"),
+            });
+            e.push(entry(Action::EqualizeWidgetWidths, eq_label, '\u{E740}', true, false));
+            let reset_label = intern(match lang {
+                Lang::Ru => format!("Сбросить ширину ({n} шт.)"),
+                Lang::Uk => format!("Скинути ширину ({n} шт.)"),
+                Lang::Fr => format!("Réinitialiser la largeur ({n})"),
+                _ => format!("Reset width ({n})"),
+            });
+            e.push(entry(Action::ResetWidgetWidth, reset_label, '\u{E72C}', true, false));
+            let clear_label = match lang {
+                Lang::Ru => "Снять выбор",
+                Lang::Uk => "Зняти вибір",
+                Lang::Fr => "Tout désélectionner",
+                _ => "Clear selection",
+            };
+            e.push(entry(Action::ClearWidgetSelection, clear_label, '\u{E711}', true, false));
+            added_size_group = true;
+        } else if !state.resizable && state.custom_width {
+            let label = match lang {
+                Lang::Ru => "Сбросить ширину",
+                Lang::Uk => "Скинути ширину",
+                Lang::Fr => "Réinitialiser la largeur",
+                _ => "Reset width",
+            };
+            e.push(entry(Action::ResetWidgetWidth, label, '\u{E72C}', true, frame.is_some() && !added_size_group));
+            added_size_group = true;
+        }
+        e.push(entry(Action::RemoveWidget, name, '\u{E74D}', true, frame.is_some() || added_size_group));
     }
     e.push(entry(Action::LockWidgets, i18n::ui(lang, if locked { "settings.unlockWidgets" } else { "settings.lockWidgets" }), '\u{E72E}', true, false));
     let mut rest = dock_entries(lang);
@@ -254,6 +392,8 @@ pub struct Menu {
     /// Separator lines.
     pub seps: Vec<[f32; 4]>,
     pub hover: Option<usize>,
+    /// Embedded pixel-width slider when opened on a resizable widget.
+    pub width_ctl: Option<WidthControl>,
 }
 
 impl Menu {
@@ -265,10 +405,11 @@ impl Menu {
 
     /// `below`: a top dock opens its menu under the cursor.
     pub fn placed(target: Target, entries: Vec<Entry>, label_w: f32, anchor: (f32, f32), bounds: (f32, f32), rtl: bool, below: bool) -> Menu {
+        let row_h = |e: &Entry| if e.action == Action::WidgetWidth { WIDTH_ROW_H } else { ROW_H };
         let w = (2.0 * ROW_INSET + LABEL_X + label_w + 8.0).max(MIN_W).min(bounds.0 - 16.0);
         // The edge choices share one row of four cells (icons only).
         let joined = |i: usize| i > 0 && entries[i].action.is_edge() && entries[i - 1].action.is_edge();
-        let h = 2.0 * PAD_Y + entries.iter().enumerate().filter(|&(i, _)| !joined(i)).map(|(_, e)| ROW_H + if e.separator_before { SEP_H } else { 0.0 }).sum::<f32>();
+        let h = 2.0 * PAD_Y + entries.iter().enumerate().filter(|&(i, _)| !joined(i)).map(|(_, e)| row_h(e) + if e.separator_before { SEP_H } else { 0.0 }).sum::<f32>();
         let x = if rtl { anchor.0 - w } else { anchor.0 };
         let left = x.min(bounds.0 - w - 8.0).max(8.0);
         let top = if below { (anchor.1 + 4.0).min(bounds.1 - h - 8.0).max(8.0) } else { (anchor.1 - h - 4.0).max(8.0) };
@@ -285,10 +426,26 @@ impl Menu {
                 seps.push([left + 8.0, y + 4.0, w - 16.0, 1.0]);
                 y += SEP_H;
             }
-            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, ROW_H]);
-            y += ROW_H;
+            let rh = row_h(e);
+            rows.push([left + ROW_INSET, y, if e.action.is_edge() { cell } else { w - 2.0 * ROW_INSET }, rh]);
+            y += rh;
         }
-        Menu { target, entries, rect: [left, top, w, h], rows, seps, hover: None }
+        Menu { target, entries, rect: [left, top, w, h], rows, seps, hover: None, width_ctl: None }
+    }
+
+    /// Geometry of the embedded width slider row: `(row_idx, row, minus_btn, slider_track, plus_btn)`.
+    pub fn width_parts(&self) -> Option<(usize, [f32; 4], [f32; 4], [f32; 4], [f32; 4])> {
+        let i = self.entries.iter().position(|e| e.action == Action::WidgetWidth)?;
+        let r = self.rows[i];
+        let cy = r[1] + 24.0;
+        let btn = 22.0;
+        let bh = 20.0;
+        let minus = [r[0] + 8.0, cy, btn, bh];
+        let plus = [r[0] + r[2] - 8.0 - btn, cy, btn, bh];
+        let tx = minus[0] + btn + 8.0;
+        let tw = (plus[0] - 8.0 - tx).max(24.0);
+        let track = [tx, cy, tw, bh];
+        Some((i, r, minus, track, plus))
     }
 
     pub fn contains(&self, p: (f32, f32)) -> bool {

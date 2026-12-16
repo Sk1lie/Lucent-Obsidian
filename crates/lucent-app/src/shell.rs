@@ -28,6 +28,12 @@ pub enum Event {
     Foreground,
     /// The PC woke from sleep: the bars are made again.
     Resumed,
+    /// Display power state changed (`false` = monitors off).
+    DisplayPower(bool),
+    /// User session locked (`true`) or unlocked (`false`).
+    SessionLocked(bool),
+    /// Global screenshot / OCR / eyedropper hotkey fired.
+    Snip(crate::snip::SnipMode),
 }
 
 /// `lucent-obsidian --lucent-guardian <pid>`: the guardian copy of this exe (started by `guardian::spawn`). Runs it and
@@ -159,6 +165,11 @@ pub fn start_sentinel<E: From<Event> + 'static + Send + std::fmt::Debug>(proxy: 
                 exit_log("lucent-obsidian: woke from sleep");
                 Event::Resumed
             }
+            SentinelEvent::DisplayPower(on) => Event::DisplayPower(on),
+            SentinelEvent::SessionLocked(locked) => Event::SessionLocked(locked),
+            SentinelEvent::ScreenshotHotkey => Event::Snip(crate::snip::SnipMode::Region),
+            SentinelEvent::OcrHotkey => Event::Snip(crate::snip::SnipMode::Ocr),
+            SentinelEvent::PickerHotkey => Event::Snip(crate::snip::SnipMode::Eyedropper),
             _ => return,
         };
         let _ = proxy.lock().send_event(ev.into());

@@ -425,11 +425,24 @@ fn hotspot_state() -> Option<bool> {
     manager.TetheringOperationalState().ok().map(|s| s == TetheringOperationalState::On)
 }
 
+struct ComGuard(bool);
+impl ComGuard {
+    fn init_mta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// `kind`: "wifi" | "bluetooth". Must run on a thread with COM initialised (MTA).
 pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComGuard::init_mta();
     let wanted = match kind {
         "wifi" => RadioKind::WiFi,
         "bluetooth" => RadioKind::Bluetooth,
@@ -455,9 +468,7 @@ pub fn set_radio(kind: &str, on: bool) -> Result<(), String> {
 }
 
 pub fn set_hotspot(on: bool) -> Result<(), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let _com = ComGuard::init_mta();
     let manager = tethering_manager().ok_or("no internet connection profile to share")?;
     let op = if on { manager.StartTetheringAsync() } else { manager.StopTetheringAsync() };
     let result = op.and_then(|o| o.join()).map_err(|e| e.to_string())?;
@@ -526,19 +537,42 @@ pub fn start(sink: Sink) {
             let mut disk_cache = (0.0, 0.0);
             let mut pdh: Option<Pdh> = None;
             let mut sensor_temp: Option<f64> = None;
-            let gpu = gpu_adapter();
+            let mut sensor_misses: u32 = 0;
+            let mut gpu: Option<(String, f64)> = None;
+            let mut gpu_checked = false;
             let mut tick: u64 = 0;
             loop {
+                // No tile shows telemetry: release PDH counters and sleep until one does (`set_demand` unparks).
+                if DEMAND.lock().is_empty() {
+                    pdh = None;
+                    *CORES.lock() = Vec::new();
+                    while DEMAND.lock().is_empty() {
+                        std::thread::park();
+                    }
+                    tick = 0;
+                }
+                if !gpu_checked {
+                    gpu = gpu_adapter();
+                    gpu_checked = true;
+                }
                 // Wildcard counters list the instances alive when added: rebuild now and then so
-                // GPU engines of apps started later are counted.
-                if tick % 60 == 0 {
+                // GPU engines of apps started later are counted. Drop old query before opening a new one.
+                if pdh.is_none() || tick % 60 == 0 {
+                    drop(pdh.take());
                     pdh = Pdh::open();
                 }
                 let (gpu_percent, vram_used, cores, temp) = pdh.as_ref().map(Pdh::sample).unwrap_or_default();
                 *CORES.lock() = cores;
-                // No thermal zone: ask a running hardware monitor, every other sample (a WMI round trip).
-                if temp.is_none() && tick % 2 == 0 {
+                // No thermal zone: ask a running hardware monitor (back off to 60 s when none is installed so we
+                // don't spin up WMI proxies every 2 s forever).
+                let sensor_every = if sensor_misses >= 3 { 60 } else { 2 };
+                if temp.is_none() && tick % sensor_every == 0 {
                     sensor_temp = sensor_cpu_temp();
+                    if sensor_temp.is_some() {
+                        sensor_misses = 0;
+                    } else {
+                        sensor_misses = sensor_misses.saturating_add(1);
+                    }
                 }
                 let temp = temp.or(sensor_temp);
                 if tick % 5 == 0 {
@@ -581,11 +615,10 @@ pub fn start(sink: Sink) {
                 }
                 tick += 1;
                 let hidden = DOCK_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
-                std::thread::park_timeout(if hidden { HIDDEN_EVERY } else if super::os::eco() { ECO_EVERY } else { VISIBLE_EVERY });
-                // No tile shows telemetry: sleep until one does (`set_demand` unparks).
-                while DEMAND.lock().is_empty() {
-                    std::thread::park();
+                if hidden {
+                    pdh = None;
                 }
+                std::thread::park_timeout(if hidden { HIDDEN_EVERY } else if super::os::eco() { ECO_EVERY } else { VISIBLE_EVERY });
             }
         })
         .expect("spawn telemetry thread");

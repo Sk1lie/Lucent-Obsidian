@@ -400,6 +400,7 @@ pub fn run_helper(args: &[String]) {
         let events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let Ok(mut hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance.into()), 0) else { return };
+        super::working_set::trim_own_working_set();
         // This thread must stay free to answer the hook at once: Windows skips (and then drops) a busy one.
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_REHOOK {

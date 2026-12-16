@@ -94,8 +94,13 @@ fn speed_ms(speed: &str) -> u32 {
 }
 
 pub fn set_style(s: &str, speed: &str) {
-    STYLE.store(Style::parse(s) as u8, Ordering::Relaxed);
+    let parsed = Style::parse(s);
+    STYLE.store(parsed as u8, Ordering::Relaxed);
     SPEED_MS.store(speed_ms(speed), Ordering::Relaxed);
+    if parsed != Style::Genie {
+        *PREPARED.lock() = None;
+        super::genie_funnel::clear_cache();
+    }
 }
 
 pub fn style() -> Style {
@@ -942,6 +947,8 @@ pub fn title_bar_hook_on() -> bool {
 pub fn set_title_bar_hook(enabled: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
     if !enabled {
+        *PREPARED.lock() = None;
+        super::genie_funnel::clear_cache();
         let tid = HOOK_THREAD.swap(0, Ordering::SeqCst);
         if tid != 0 && tid != HOOK_STARTING {
             unsafe {
@@ -996,6 +1003,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             // A real click: pressed and released on the same window's minimize button.
             if let Some((hwnd, icon, kind)) = target.filter(|(h, _, _)| h.0 as isize == pressed) {
                 on_minimize_click(hwnd, icon, kind);
+            } else {
+                // Cancelled click: drop the prepared snapshot right away instead of holding it in RAM.
+                *PREPARED.lock() = None;
             }
         }
     }

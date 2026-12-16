@@ -22,15 +22,11 @@ pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, dur
     }
 
     let duration_s = if duration_ms > 0 { (duration_ms + 500) / 1000 } else { 0 };
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(12))
-        .user_agent(concat!("LucentObsidian/", env!("CARGO_PKG_VERSION"), " (Windows)"))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Reuse the shared reqwest client instead of re-loading the Windows root cert store on every track change.
+    let client = &*super::api_poller::CLIENT;
 
     let mut lrclib_err = None;
-    match search_lrclib(&client, artist, title, album, duration_s).await {
+    match search_lrclib(client, artist, title, album, duration_s).await {
         Ok(lines) if !lines.is_empty() => return Ok(lines),
         Ok(_) => {}
         Err(e) => lrclib_err = Some(e),
@@ -39,7 +35,7 @@ pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, dur
     let cleaned_artist = super::spotifast::clean_artist(artist);
     let cleaned_title = super::spotifast::clean_title(title);
     if cleaned_artist != artist.trim() || cleaned_title != title.trim() {
-        match search_lrclib(&client, &cleaned_artist, &cleaned_title, album, duration_s).await {
+        match search_lrclib(client, &cleaned_artist, &cleaned_title, album, duration_s).await {
             Ok(lines) if !lines.is_empty() => return Ok(lines),
             Ok(_) => {}
             Err(e) if lrclib_err.is_none() => lrclib_err = Some(e),

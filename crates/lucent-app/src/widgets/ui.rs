@@ -79,7 +79,6 @@ pub mod glyph {
     pub const OPEN: char = '\u{E8A7}';
     pub const TIMER: char = '\u{E916}';
     pub const DOWNLOAD: char = '\u{E896}';
-    pub const FIRE: char = '\u{ECAD}';
     pub const BELL: char = '\u{EA8F}';
     pub const BELL_OFF: char = '\u{E7ED}';
     pub const CHEVRON_LEFT: char = '\u{E76B}';
@@ -959,4 +958,95 @@ impl<'a> Ui<'a> {
             ui.quad(Quad::new(x, cy - size * 0.6, 1.5, size * 1.2, accent));
         });
     }
+
+    /// Renders a precomputed RLE QR matrix on a crisp white rounded plate with a quiet zone (>= 4 modules).
+    /// Shared between the `qr` widget (Phase 3) and `phone-link` widget (Phase 4).
+    pub fn qr_code(&mut self, r: [f32; 4], matrix: &QrMatrix) {
+        let side = r[2].min(r[3]);
+        if side < 16.0 || matrix.size == 0 {
+            return;
+        }
+        let x0 = r[0] + (r[2] - side) / 2.0;
+        let y0 = r[1] + (r[3] - side) / 2.0;
+        // White contrasting backdrop.
+        self.quad(Quad::new(x0, y0, side, side, [1.0, 1.0, 1.0, 1.0]).radius(10.0));
+        // Quiet zone: 4 modules on each side.
+        const QUIET: usize = 4;
+        let total_mods = (matrix.size + QUIET * 2) as f32;
+        let cell = side / total_mods;
+        let ox = x0 + QUIET as f32 * cell;
+        let oy = y0 + QUIET as f32 * cell;
+        let black = [0.06, 0.06, 0.08, 1.0];
+        for &(row, col, len) in &matrix.runs {
+            let rx = ox + col as f32 * cell;
+            let ry = oy + row as f32 * cell;
+            let rw = len as f32 * cell;
+            // Slight 0.25 px overlap avoids sub-pixel hairline seams between adjacent rows.
+            self.quad(Quad::new(rx, ry, rw + 0.15, cell + 0.2, black));
+        }
+    }
+}
+
+/// Maximum byte length accepted for QR generation (~1024 bytes keeps scan reliability high).
+pub const QR_MAX_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrError {
+    Empty,
+    TooLong,
+    Encode,
+}
+
+/// Horizontal run-length encoded QR code matrix: adjacent dark modules on the same row are
+/// merged into a single `(row, col_start, run_len)` quad for minimal GPU instance count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub size: usize,
+    pub runs: Vec<(usize, usize, usize)>,
+}
+
+pub fn build_qr(text: &str) -> Result<QrMatrix, QrError> {
+    if text.trim().is_empty() {
+        return Err(QrError::Empty);
+    }
+    if text.len() > QR_MAX_BYTES {
+        return Err(QrError::TooLong);
+    }
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|_| QrError::Encode)?;
+    let size = code.width();
+    let colors = code.to_colors();
+    let mut runs = Vec::new();
+    for row in 0..size {
+        let mut col = 0;
+        while col < size {
+            if colors[row * size + col] == qrcode::Color::Dark {
+                let start = col;
+                while col < size && colors[row * size + col] == qrcode::Color::Dark {
+                    col += 1;
+                }
+                runs.push((row, start, col - start));
+            } else {
+                col += 1;
+            }
+        }
+    }
+    Ok(QrMatrix { size, runs })
+}
+
+/// Small crisp vector QR glyph drawn with quads (no font dependency), centered in `r`.
+pub fn draw_qr_icon(ui: &mut Ui, r: [f32; 4], color: Rgba) {
+    let s = r[2].min(r[3]).clamp(12.0, 20.0);
+    let x = r[0] + (r[2] - s) / 2.0;
+    let y = r[1] + (r[3] - s) / 2.0;
+    let u = s / 7.0;
+    // Three finder squares (top-left, top-right, bottom-left) + data dots (bottom-right).
+    for (cx, cy) in [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)] {
+        ui.quad(Quad::new(x + cx * u, y + cy * u, 3.0 * u, 3.0 * u, [0.0; 4]).radius(0.4 * u).border((u * 0.65).max(1.0), color));
+        ui.quad(Quad::new(x + (cx + 1.0) * u, y + (cy + 1.0) * u, u, u, color));
+    }
+    ui.quad(Quad::new(x + 4.0 * u, y + 4.0 * u, u, u, color));
+    ui.quad(Quad::new(x + 6.0 * u, y + 4.0 * u, u, u, color));
+    ui.quad(Quad::new(x + 5.0 * u, y + 5.0 * u, u, u, color));
+    ui.quad(Quad::new(x + 4.0 * u, y + 6.0 * u, 3.0 * u, u, color));
 }

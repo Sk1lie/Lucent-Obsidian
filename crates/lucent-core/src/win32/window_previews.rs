@@ -107,31 +107,51 @@ fn capture(hwnd: HWND) -> Option<String> {
         };
         let old = SelectObject(dc, bitmap.into());
         let printed = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT).as_bool();
-        let pixels = if printed && !bits.is_null() {
-            Some(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec())
+        let (cl, ct, cw, ch) = crop;
+        let (tw, th) = fit(cw as u32, ch as u32, MAX_W, MAX_H);
+        let small = if printed && !bits.is_null() && tw > 0 && th > 0 {
+            // Downsample directly from the GDI DIB buffer into the small thumbnail, avoiding two
+            // full-resolution (up to ~33 MB each at 4K) intermediate allocations.
+            let raw = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            let mut out = vec![0u8; (tw * th * 4) as usize];
+            let (tw_u, th_u) = (tw as usize, th as usize);
+            let (cw_u, ch_u, w_u, cl_u, ct_u) = (cw as usize, ch as usize, w as usize, cl as usize, ct as usize);
+            for dy in 0..th_u {
+                let y0 = ct_u + dy * ch_u / th_u;
+                let y1 = (ct_u + ((dy + 1) * ch_u).div_ceil(th_u)).max(y0 + 1).min(ct_u + ch_u);
+                for dx in 0..tw_u {
+                    let x0 = cl_u + dx * cw_u / tw_u;
+                    let x1 = (cl_u + ((dx + 1) * cw_u).div_ceil(tw_u)).max(x0 + 1).min(cl_u + cw_u);
+                    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+                    for sy in y0..y1 {
+                        let row = sy * w_u;
+                        for sx in x0..x1 {
+                            let idx = (row + sx) * 4;
+                            b += raw[idx] as u64;
+                            g += raw[idx + 1] as u64;
+                            r += raw[idx + 2] as u64;
+                            n += 1;
+                        }
+                    }
+                    let dst = (dy * tw_u + dx) * 4;
+                    out[dst] = (r / n) as u8;
+                    out[dst + 1] = (g / n) as u8;
+                    out[dst + 2] = (b / n) as u8;
+                    out[dst + 3] = 255;
+                }
+            }
+            Some(out)
         } else {
             None
         };
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
-        let pixels = pixels?;
-
-        let (cl, ct, cw, ch) = crop;
-        let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
-        for y in ct..ct + ch {
-            let row = &pixels[((y * w + cl) * 4) as usize..((y * w + cl + cw) * 4) as usize];
-            for p in row.chunks_exact(4) {
-                // GDI leaves alpha undefined: the thumbnail is opaque.
-                rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
-            }
-        }
-        if is_blank(&rgba) {
+        let out = small?;
+        if is_blank(&out) {
             return None;
         }
-        let full = image::RgbaImage::from_raw(cw as u32, ch as u32, rgba)?;
-        let (tw, th) = fit(cw as u32, ch as u32, MAX_W, MAX_H);
-        let small = image::imageops::resize(&full, tw, th, image::imageops::FilterType::Triangle);
+        let small = image::RgbaImage::from_raw(tw, th, out)?;
         let mut png = Vec::new();
         small.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))

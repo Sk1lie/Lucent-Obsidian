@@ -143,11 +143,18 @@ fn clear_foreign_blur(hwnd: HWND) {
 /// DefWindowProc painted the title bar on the layered window. lParam -1 = « do not repaint the non-client area »
 /// (the Tauri dock's fix for #36 / #23); winit still sees the message for its focus state.
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _id: usize, _data: usize) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::Shell::DefSubclassProc;
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCACTIVATE {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, MNC_CLOSE, SC_KEYMENU, WM_MENUCHAR, WM_NCACTIVATE, WM_SHOWWINDOW, WM_SYSCOMMAND, WM_TIMER};
+    if msg == WM_NCACTIVATE {
         return unsafe { DefSubclassProc(hwnd, msg, wparam, windows::Win32::Foundation::LPARAM(-1)) };
     }
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WM_SHOWWINDOW, WM_TIMER};
+    if msg == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+        return LRESULT(0);
+    }
+    if msg == WM_MENUCHAR {
+        return LRESULT((MNC_CLOSE as isize) << 16);
+    }
     if msg == WM_TIMER && wparam.0 == OVERLAY_SUBCLASS {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
             clear_foreign_blur(hwnd);
@@ -244,10 +251,15 @@ pub fn is_click_through(hwnd: HWND) -> bool {
 /// A flyout that takes the keyboard (search) lets the dock be activated while it is open, and only then:
 /// WS_EX_NOACTIVATE comes back the moment it closes, so a click on the dock never steals the focus otherwise.
 pub fn set_focusable(hwnd: HWND, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE};
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let bit = WS_EX_NOACTIVATE.0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex & !bit } else { ex | bit });
+        let wanted = if on { ex & !bit } else { ex | bit };
+        if wanted != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if on {
             take_foreground(hwnd);
         }
@@ -263,6 +275,7 @@ pub fn take_foreground(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId};
     unsafe {
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            let _ = SetFocus(Some(hwnd));
             return;
         }
         let fg = GetForegroundWindow();
@@ -336,6 +349,16 @@ pub fn clipboard_text() -> Option<String> {
 /// Blocks: call it on a thread of its own (it runs its own modal loop in a fresh STA). None when cancelled.
 pub fn pick_image(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
     pick_file(owner, title, "GIF, PNG, JPG, WebP", "*.gif;*.png;*.jpg;*.jpeg;*.webp")
+}
+
+/// Windows' Open dialog for a live wallpaper (video, WGSL shader, animated or static image).
+pub fn pick_wallpaper(owner: isize, title: &str) -> Result<Option<std::path::PathBuf>, String> {
+    pick_file(
+        owner,
+        title,
+        "Wallpapers (MP4, WebM, MOV, WGSL, GIF, WebP, PNG, JPG)",
+        "*.mp4;*.webm;*.mov;*.m4v;*.wgsl;*.gif;*.webp;*.png;*.jpg;*.jpeg;*.bmp",
+    )
 }
 
 /// The same dialog for a program or a shortcut (the shortcut itself, not what it points to: it keeps its arguments).
@@ -493,25 +516,33 @@ mod tests {
 }
 
 /// Floating windows kept over every other app (the music player): re-raised to the top of the topmost band by
-/// `raise_floats` (`start_float_keeper`: on every foreground change, and once a second).
+/// `raise_floats` (`start_float_keeper`: on every foreground change, and once a second). Parked while empty.
 static FLOATS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+static FLOATS_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 
 pub fn keep_on_top(hwnd: HWND, on: bool) {
     if let Ok(mut f) = FLOATS.lock() {
         f.retain(|&h| h != hwnd.0 as isize);
         if on {
             f.push(hwnd.0 as isize);
+            FLOATS_WAKE.notify_one();
         }
     }
 }
 
-/// A 150 ms watch of the foreground window: any change (an app, the Start menu, another topmost window) puts the
-/// floating windows back on top; once a second anyway.
+/// A 150 ms watch of the foreground window while at least one floating window is registered; sleeps on a condvar
+/// when none exist so an idle session costs zero wakeups.
 pub fn start_float_keeper() {
-    let _ = std::thread::Builder::new().name("lucent-float-top".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("lucent-float-top".into()).stack_size(256 * 1024).spawn(|| {
         let mut last = 0isize;
         let mut n = 0u32;
         loop {
+            {
+                let mut f = FLOATS.lock().unwrap_or_else(|e| e.into_inner());
+                while f.is_empty() {
+                    f = FLOATS_WAKE.wait(f).unwrap_or_else(|e| e.into_inner());
+                }
+            }
             std::thread::sleep(std::time::Duration::from_millis(150));
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
             n += 1;

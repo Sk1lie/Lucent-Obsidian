@@ -163,6 +163,8 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -512;
+PRAGMA journal_size_limit = 1048576;
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,
@@ -261,6 +263,7 @@ impl Db {
             conn = Connection::open(path)?;
         }
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
         Ok(Db { conn: Mutex::new(conn) })
     }
 

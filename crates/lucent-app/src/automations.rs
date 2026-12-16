@@ -4,7 +4,7 @@
 //! Every alert fires once: its key is kept in `kv.toast_fired` for 45 days, like the WebView's localStorage.
 
 use chrono::{DateTime, Local, TimeZone};
-use lucent_core::automations::{self as core, Burns, Fired, Revenue};
+use lucent_core::automations::{self as core, Burns, Fired};
 use lucent_core::i18n::{Lang, ui, ui_dyn, ui_fill};
 use lucent_core::storage::db::Db;
 use lucent_core::storage::settings::Settings;
@@ -12,12 +12,11 @@ use serde_json::Value;
 
 use crate::toast::{Toast, ToastAction};
 use crate::widgets::data::{list, num, text};
-use crate::widgets::{ai, format, prayer};
+use crate::widgets::{ai, format};
 
 pub struct Automations {
     fired: Fired,
     burns: Burns,
-    revenue: Revenue,
 }
 
 /// What a calendar check asks for: toasts, a media pause, and when to look again.
@@ -33,13 +32,12 @@ impl Automations {
         Automations {
             fired: Fired::load(db.kv_get(core::KV_FIRED).as_deref(), now_ms),
             burns: Burns::load(db.kv_get(core::KV_BURN).as_deref()),
-            revenue: Revenue::load(db.kv_get(core::KV_REVENUE).as_deref()),
         }
     }
 
     /// The `kv` documents to save, once something changed.
     pub fn take_saves(&mut self) -> Vec<(&'static str, String)> {
-        [(core::KV_FIRED, self.fired.take_save()), (core::KV_BURN, self.burns.take_save()), (core::KV_REVENUE, self.revenue.take_save())]
+        [(core::KV_FIRED, self.fired.take_save()), (core::KV_BURN, self.burns.take_save())]
             .into_iter()
             .filter_map(|(k, v)| Some((k, v?)))
             .collect()
@@ -49,31 +47,6 @@ impl Automations {
     pub fn reset_history(&mut self) {
         self.fired.clear();
         self.burns.clear();
-    }
-
-    /// Prayer alerts due now (`data` = the `prayer` provider's data), each with « is the adhan » (the chime rings for
-    /// those), and when the next one is due.
-    pub fn prayer(&mut self, data: &Value, settings: &Settings, lang: Lang, now: DateTime<Local>) -> (Vec<(Toast, bool)>, Option<DateTime<Local>>) {
-        let prefs = &settings.prayer;
-        let (due, next) = prayer::due(data, &prefs.alerts, prefs.reminder_minutes, now);
-        let place = [text(data, "name"), text(data, "city")].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_string();
-        let mut out = Vec::new();
-        for d in due {
-            if !self.fired.once(&d.once, now.timestamp_millis()) {
-                continue;
-            }
-            let name = ui_dyn(lang, &format!("prayer.{}", d.key)).unwrap_or(d.key);
-            let time = format::time(lang, &settings.time_format, &d.at);
-            out.push(if d.pre {
-                let title = ui_fill(lang, "prayer.toast.soon", &[("name", name), ("minutes", &prefs.reminder_minutes.to_string())]);
-                let sub = ui_fill(lang, "prayer.toast.at", &[("time", &time), ("place", &place)]);
-                (Toast::new(format!("prayer-pre-{}-{}", d.date, d.key), "prayer", title, Some(sub)).lasting(12_000), false)
-            } else {
-                let title = if d.key == "sunrise" { ui_fill(lang, "prayer.toast.sunrise", &[("time", &time)]) } else { ui_fill(lang, "prayer.toast.now", &[("name", name), ("time", &time)]) };
-                (Toast::new(format!("prayer-{}-{}", d.date, d.key), "prayer", title, Some(place.clone())).lasting(20_000), true)
-            });
-        }
-        (out, next)
     }
 
     /// AI quota warnings for one provider's usage data (`onAiUsage`): one toast per level per reset window, or one
@@ -120,23 +93,6 @@ impl Automations {
             }
         }
         out
-    }
-
-    /// Rule 3 (`onRevenue`): the largest milestone the 30-day revenue just crossed, once per 30 days.
-    pub fn revenue(&mut self, id: &str, data: &Value, settings: &Settings, lang: Lang, now_ms: i64) -> Option<Toast> {
-        if !core::REVENUE_PROVIDERS.contains(&id) {
-            return None;
-        }
-        let total = num(data, "total30d")?;
-        let previous = self.revenue.swap(id, total);
-        let rule = &settings.automations.revenue_milestone;
-        let crossed = core::milestone_crossed(previous.filter(|_| rule.enabled)?, total, &rule.milestones)?;
-        if !self.fired.once(&format!("revenue:{id}:{crossed}:{}", core::revenue_bucket(now_ms)), now_ms) {
-            return None;
-        }
-        let sub = [ui(lang, "toast.revenue.subtitle"), text(data, "provider")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let title = ui_fill(lang, "toast.revenue.title", &[("amount", &format::money(lang, crossed, text(data, "currency"), false))]);
-        Some(Toast::new(format!("revenue-{id}-{crossed}"), "revenue", title, Some(sub)).lasting(12_000))
     }
 }
 
@@ -227,10 +183,6 @@ pub fn test(rule: &str, settings: &Settings, lang: Lang, playing: bool, now: Dat
             let t = ai_toast(lang, tf, "Claude", "seven_day", "Weekly", 88.0, Some(at.timestamp_millis()), Some(&reset.to_rfc3339()), false, now);
             (t, ui(lang, "toast.test.ai").into())
         }
-        "revenueMilestone" => {
-            let title = ui_fill(lang, "toast.revenue.title", &[("amount", &format::money(lang, 3000.0, "USD", false))]);
-            (Toast::new(format!("revenue-test-{n}"), "revenue", title, Some(ui(lang, "toast.revenue.subtitle").into())).lasting(10_000), ui(lang, "toast.test.revenue").into())
-        }
         "renewalReminder" => (renewal_toast(lang, tf, &sample("toast.test.sampleRenewal", 20 * 60, true), now), ui(lang, "toast.test.renewal").into()),
         _ => return None,
     })
@@ -267,7 +219,7 @@ mod tests {
     use serde_json::json;
 
     fn fresh() -> Automations {
-        Automations { fired: Fired::default(), burns: Burns::default(), revenue: Revenue::default() }
+        Automations { fired: Fired::default(), burns: Burns::default() }
     }
 
     #[test]
@@ -321,22 +273,10 @@ mod tests {
     }
 
     #[test]
-    fn revenue_needs_a_previous_reading_and_a_crossing() {
-        let mut a = fresh();
-        let s = Settings::default();
-        let d = |t: f64| json!({ "total30d": t, "currency": "USD", "provider": "Stripe" });
-        assert!(a.revenue("stripe", &d(2500.0), &s, Lang::En, 0).is_none(), "first reading");
-        let t = a.revenue("stripe", &d(3100.0), &s, Lang::En, 0).unwrap();
-        assert!(t.subtitle.unwrap().ends_with("· Stripe"));
-        assert!(a.revenue("stripe", &d(3200.0), &s, Lang::En, 0).is_none());
-        assert!(a.revenue("github", &d(9e9), &s, Lang::En, 0).is_none(), "not a revenue provider");
-    }
-
-    #[test]
     fn every_rule_has_a_test_toast() {
         let s = Settings::default();
         let now = Local.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
-        for rule in ["preMeetingPause", "aiLimitWarning", "revenueMilestone", "renewalReminder"] {
+        for rule in ["preMeetingPause", "aiLimitWarning", "renewalReminder"] {
             let (t, msg) = test(rule, &s, Lang::Fr, false, now).unwrap();
             assert!(!t.title.is_empty() && !msg.is_empty(), "{rule}");
         }

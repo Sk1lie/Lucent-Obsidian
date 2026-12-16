@@ -15,11 +15,16 @@ impl<V: Clone> LruCache<V> {
 
     /// Clone of the cached value; marks it most recently used.
     pub fn get(&mut self, key: &str) -> Option<V> {
+        self.get_ref(key).cloned()
+    }
+
+    /// Borrow the cached value without cloning; marks it most recently used.
+    pub fn get_ref(&mut self, key: &str) -> Option<&V> {
         self.tick += 1;
         let tick = self.tick;
         self.entries.get_mut(key).map(|(value, used)| {
             *used = tick;
-            value.clone()
+            &*value
         })
     }
 

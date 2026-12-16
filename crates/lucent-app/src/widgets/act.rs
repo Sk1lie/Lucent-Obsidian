@@ -7,8 +7,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use lucent_core::host::HostRef;
-use lucent_core::providers::{api_poller, prayer_times};
-use lucent_core::storage::{media, secrets, shelf};
+use lucent_core::providers::api_poller;
+use lucent_core::storage::{media, secrets, shelf, wallpapers};
 use lucent_core::win32::file_drag::Dropped;
 use lucent_core::win32::games;
 use lucent_core::win32::media_smtc::{self, MediaCommand};
@@ -27,12 +27,6 @@ pub enum ProfileOp {
     Switch(String),
     Delete(String),
     Rename(String, String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PrayerPlace {
-    Mosque { slug: String, name: String },
-    City { name: String, lat: f64, lon: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,15 +138,24 @@ pub enum Act {
     Poke(Need),
     /// « Focus » (Lucent's own do-not-disturb), saved to the settings.
     Dnd(bool),
+    /// Ping widget target / custom host / interval change (saved to settings & reconfigures worker).
+    PingConfig(String, String, u32),
+    /// Download speedtest start / cancel.
+    SpeedtestStart,
+    SpeedtestCancel,
+    /// Start an interactive screenshot / eyedropper / OCR capture (handled on UI thread to hide docks first).
+    Snip(crate::snip::SnipMode),
+    /// Toggle screenshot clipboard copy / save options.
+    ScreenshotOpts(bool, bool),
+    /// Phone Link server on/off, token reset, clipboard push, file share from drag-and-drop.
+    PhoneLinkToggle(bool),
+    PhoneLinkResetToken,
+    PhoneLinkSendClipboard,
+    PhoneLinkShareFiles(Vec<String>),
     /// A Start menu switch: `clear`, `ambiance`, `bulge` or `capture`.
     Flag(&'static str, bool),
     /// Join a Wi-Fi network with its saved profile (or an open one).
     WifiConnect(String),
-    /// Prayer bells (`prayer.alerts`) and the reminder lead time, saved to the settings.
-    PrayerAlerts(Vec<String>),
-    PrayerReminder(u32),
-    /// The prayer place picked in the widget's flyout.
-    PrayerPlace(PrayerPlace),
     /// Bring Liner forward, or start it.
     OpenLiner,
     /// Read a note; answered as the topic `note:<id>` (a string).
@@ -177,10 +180,8 @@ pub enum Act {
     Toast(crate::toast::Toast),
     /// Settings: store (or with "" remove) a DPAPI secret, answered as `secrets` (the stored names).
     Secret(&'static str, String),
-    /// Settings: city search (target "weather" | "prayer", query, language), answered as `geocode`.
+    /// Settings: city search (target "weather", query, language), answered as `geocode`.
     Geocode(&'static str, String, &'static str),
-    /// Settings: Mawaqit mosque search (or a pasted mosque link), answered as `mosques`.
-    Mosques(String),
     /// Settings: Windows' Open dialog over the Settings window (its HWND, the dialog title); the picture is copied
     /// into `widget_media` and becomes the Start button's.
     StartImage(isize, String),
@@ -204,6 +205,14 @@ pub enum Act {
     UpdateNow,
     /// Settings › About: Windows' Save dialog over Settings (its HWND), then the sanitized diagnostics written there.
     DiagExport(isize, &'static str),
+    /// Settings › Wallpaper: load the current library (`wallpaper:library`).
+    WallpaperList,
+    /// Settings › Wallpaper: open Windows' Open dialog (owner, title) and copy/import the chosen wallpaper.
+    WallpaperPick(isize, String),
+    /// Settings › Wallpaper: scan local Steam Workshop (431960) folders and import compatible video/image items.
+    WallpaperSteamImport,
+    /// Settings › Wallpaper: delete a user-imported wallpaper by ID (`wallpaper:library`).
+    WallpaperDelete(String),
 }
 
 fn value<T: Serialize>(v: &T) -> Value {
@@ -241,7 +250,7 @@ fn poll_of(need: Need) -> Option<(&'static str, Option<Duration>)> {
         Need::Clipboard => ("clipboard:changed", None),
         // Local maths from the weather location, which Settings can change.
         Need::Sun => ("sun", Some(s(15 * 60))),
-        Need::Telemetry | Need::Media | Need::Providers | Need::AppIndex => return None,
+        Need::Telemetry | Need::Media | Need::Providers | Need::AppIndex | Need::Ping | Need::PhoneLink => return None,
     })
 }
 
@@ -270,6 +279,26 @@ fn fetch(need: Need, host: &HostRef) -> Value {
             // A device that tells no charge is listed too (`battery` null): the flyout says so.
             let mut l: Vec<Value> = bluetooth::connected_with_battery().into_iter().map(|d| serde_json::json!({ "name": d.name, "kind": d.kind, "battery": d.battery, "charging": false })).collect();
             l.extend(lucent_core::win32::hidpp::batteries().iter().map(value));
+            for extra in lucent_core::win32::hid_battery::batteries() {
+                // If a live USB/2.4 GHz reading arrives for a dual-mode mouse/headset whose Bluetooth link is only
+                // kept alive by the BLE sleep grace window, replace any Bluetooth entry with a matching name/kind.
+                if !extra.cached {
+                    let extra_lower = extra.info.name.to_lowercase();
+                    l.retain(|d| {
+                        let same_kind = d["kind"] == extra.info.kind;
+                        let same_name = d["name"].as_str().is_some_and(|n| {
+                            let nl = n.to_lowercase();
+                            nl == extra_lower || (nl.contains("m5 ultra") && extra_lower.contains("m5 ultra"))
+                        });
+                        !(same_kind && same_name)
+                    });
+                }
+                // Skip a stale cached 2.4 GHz reading if a live Bluetooth device of the same kind is already active.
+                let dup_live_bt = extra.cached && l.iter().any(|d| d["kind"] == extra.info.kind && d["battery"].is_number());
+                if !dup_live_bt {
+                    l.push(value(&extra.info));
+                }
+            }
             // An Xbox pad over Bluetooth is already there, with its exact charge.
             if !l.iter().any(|d| d["kind"] == "controller" && d["battery"].is_number()) {
                 l.retain(|d| d["kind"] != "controller" || !d["name"].as_str().is_some_and(|n| n.to_lowercase().contains("xbox")));
@@ -824,13 +853,6 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                 host.emit("geocode", serde_json::json!({ "target": target, "query": q, "places": r.as_ref().ok(), "error": r.as_ref().err() }));
             });
         }
-        Act::Mosques(q) => {
-            let host = host.clone();
-            rt.spawn(async move {
-                let r = prayer_times::search(&api_poller::CLIENT, &q).await;
-                host.emit("mosques", serde_json::json!({ "query": q, "list": r.as_ref().ok().map(value), "error": r.as_ref().err() }));
-            });
-        }
         Act::StartImage(owner, title) => {
             let host = host.clone();
             slow("start-image", move || report("start image", start_image(&host, owner, &title)));
@@ -941,27 +963,88 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             let lang = lucent_core::i18n::Lang::parse(lang);
             slow("diagnostics", move || report("diagnostics export", crate::diag::export(&host, owner, lang)));
         }
+        Act::WallpaperList => {
+            let list = wallpapers::list(host.db());
+            host.emit("wallpaper:library", value(&list));
+        }
+        Act::WallpaperPick(owner, title) => {
+            let host = host.clone();
+            slow("wallpaper-pick", move || {
+                match crate::overlay::pick_wallpaper(owner, &title) {
+                    Ok(Some(path)) => match wallpapers::import_file(host.db(), &path) {
+                        Ok(entry) => {
+                            let list = wallpapers::list(host.db());
+                            host.emit("wallpaper:library", value(&list));
+                            host.emit("wallpaper:imported", value(&entry.id));
+                        }
+                        Err(e) => {
+                            report("wallpaper import", Err(e.clone()));
+                            host.emit("wallpaper:notice", serde_json::json!({ "error": e }));
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        report("wallpaper pick", Err(e.clone()));
+                        host.emit("wallpaper:notice", serde_json::json!({ "error": e }));
+                    }
+                }
+            });
+        }
+        Act::WallpaperSteamImport => {
+            let host = host.clone();
+            slow("wallpaper-steam", move || {
+                let rep = wallpapers::import_steam_workshop(host.db());
+                let list = wallpapers::list(host.db());
+                host.emit("wallpaper:library", value(&list));
+                host.emit("wallpaper:notice", value(&rep));
+            });
+        }
+        Act::WallpaperDelete(id) => {
+            let host = host.clone();
+            slow("wallpaper-delete", move || {
+                report("wallpaper delete", wallpapers::delete_entry(host.db(), &id).map(|_| ()));
+                let list = wallpapers::list(host.db());
+                host.emit("wallpaper:library", value(&list));
+            });
+        }
         Act::Dnd(on) => edit_settings(host, |s| s.do_not_disturb = on),
+        Act::PingConfig(target, custom_host, interval) => {
+            let interval = lucent_core::win32::ping::normalize_interval(interval);
+            lucent_core::win32::ping::configure(&target, &custom_host, interval);
+            edit_settings(host, |s| {
+                s.ping_target = target;
+                s.ping_host = custom_host;
+                s.ping_interval = interval;
+            });
+        }
+        Act::SpeedtestStart => {
+            lucent_core::win32::ping::start_speedtest(host.clone(), rt);
+        }
+        Act::SpeedtestCancel => {
+            lucent_core::win32::ping::cancel_speedtest();
+        }
+        Act::Snip(_) => {}
+        Act::ScreenshotOpts(copy, save) => edit_settings(host, |s| {
+            s.screenshot_copy = copy;
+            s.screenshot_save = save;
+        }),
+        Act::PhoneLinkToggle(_) => {}
+        Act::PhoneLinkResetToken => lucent_core::phone_link::reset_token(),
+        Act::PhoneLinkSendClipboard => {
+            if let Some(txt) = clipboard::read_text() {
+                lucent_core::phone_link::push_text_to_phone(txt);
+            }
+        }
+        Act::PhoneLinkShareFiles(paths) => {
+            let bufs: Vec<std::path::PathBuf> = paths.into_iter().map(std::path::PathBuf::from).collect();
+            lucent_core::phone_link::share_files(bufs);
+        }
         Act::Flag(name, on) => edit_settings(host, |s| match name {
             "clear" => s.clear_mode = on,
             "ambiance" => s.music_ambiance = on,
             "bulge" => s.glass_bulge = on,
             "capture" => s.capture_visible = on,
             _ => {}
-        }),
-        Act::PrayerAlerts(keys) => edit_settings(host, |s| s.prayer.alerts = keys),
-        Act::PrayerReminder(m) => edit_settings(host, |s| s.prayer.reminder_minutes = m),
-        Act::PrayerPlace(p) => edit_settings(host, |s| match p {
-            PrayerPlace::Mosque { slug, name } => {
-                s.prayer.source = "mawaqit".into();
-                s.prayer.mosque_slug = slug;
-                s.prayer.mosque_name = name;
-            }
-            PrayerPlace::City { name, lat, lon } => {
-                s.prayer.source = "city".into();
-                s.prayer.city = name;
-                (s.prayer.latitude, s.prayer.longitude) = (lat, lon);
-            }
         }),
         Act::WifiConnect(ssid) => {
             let poller = poller.clone();

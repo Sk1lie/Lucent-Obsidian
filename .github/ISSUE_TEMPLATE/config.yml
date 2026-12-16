@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Discord
+  - name: Upstream Discord (original Lucent Obsidian)
     url: https://discord.gg/y2U57CQ5CC
-    about: Quick questions, a beta build to try, other users' setups.
+    about: Original Lucent Obsidian community (please report fork-specific bugs in this repository's Issues).
   - name: Security problem
-    url: https://github.com/Ayoub-Yone/Lucent-Obsidian/security
+    url: https://github.com/Sk1lie/Lucent-Obsidian/security
     about: Report a vulnerability privately, never in a public issue.

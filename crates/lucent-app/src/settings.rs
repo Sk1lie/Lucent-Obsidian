@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
-use lucent_core::providers::prayer_times;
 use lucent_core::storage::settings::{MAX_BAR_HEIGHT, MIN_BAR_HEIGHT, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
@@ -66,6 +65,8 @@ const BUG_REPORTERS: &[&str] = &["antocaffa", "Danat3", "danielc1304", "DejaVuDa
 pub enum Tab {
     General,
     Appearance,
+    /// Native live wallpaper engine (hardware video, WGSL shaders, images).
+    Wallpaper,
     /// Everything that follows the music (bulge, ambiance, lyrics, transport, volume).
     Music,
     /// Game mode and the performance switches that matter while playing.
@@ -83,7 +84,7 @@ pub enum Tab {
 /// The sidebar (`NAV` in SettingsModal.tsx), the report tab replaced by About (version, updates, report, credits).
 const NAV: [(&str, &[Tab]); 5] = [
     ("settings.group.general", &[Tab::General]),
-    ("settings.group.appearance", &[Tab::Appearance, Tab::Music, Tab::Gaming]),
+    ("settings.group.appearance", &[Tab::Appearance, Tab::Wallpaper, Tab::Music, Tab::Gaming]),
     ("settings.group.widgets", &[Tab::Widgets, Tab::Modules, Tab::Calendar]),
     ("settings.group.integrations", &[Tab::Accounts, Tab::Integrations]),
     ("settings.group.system", &[Tab::Automations, Tab::Advanced, Tab::About]),
@@ -91,9 +92,10 @@ const NAV: [(&str, &[Tab]); 5] = [
 
 /// The tab's icon (`assets/settings/<tab>.png`, cut from the user's render by scripts/gen_settings_icons.py), by
 /// its icon-array key.
-const NAV_ICONS: [(Tab, &str, &[u8]); 12] = [
+const NAV_ICONS: [(Tab, &str, &[u8]); 13] = [
     (Tab::General, "settings:general", include_bytes!("../assets/settings/general.png")),
     (Tab::Appearance, "settings:appearance", include_bytes!("../assets/settings/appearance.png")),
+    (Tab::Wallpaper, "settings:wallpaper", include_bytes!("../assets/settings/wallpaper.png")),
     (Tab::Music, "settings:music", include_bytes!("../assets/settings/music.png")),
     (Tab::Gaming, "settings:gaming", include_bytes!("../assets/settings/gaming.png")),
     (Tab::Widgets, "settings:widgets", include_bytes!("../assets/settings/widgets.png")),
@@ -123,6 +125,7 @@ fn nav_tint(tab: Tab) -> [f32; 4] {
     let (r, g, b) = match tab {
         Tab::General => (0x8E, 0x8E, 0x93),
         Tab::Appearance => (0x2C, 0x2C, 0x2E),
+        Tab::Wallpaper => (0x32, 0x96, 0xD8),
         Tab::Music => (0xFA, 0x2D, 0x48),
         Tab::Gaming => (0x30, 0xB4, 0x50),
         Tab::Widgets => (0x0A, 0x84, 0xFF),
@@ -143,6 +146,7 @@ impl Tab {
         Some(match id {
             "general" => Tab::General,
             "appearance" => Tab::Appearance,
+            "wallpaper" | "wallpapers" => Tab::Wallpaper,
             "music" | "musique" => Tab::Music,
             "gaming" | "jeu" => Tab::Gaming,
             "widgets" => Tab::Widgets,
@@ -165,6 +169,7 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
         Tab::Gaming => return lucent_core::i18n::bi(lang, "Mode gaming", "Gaming"),
         Tab::General => "settings.tab.general",
         Tab::Appearance => "settings.tab.appearance",
+        Tab::Wallpaper => "settings.wallpaper",
         Tab::Widgets => "settings.tab.widgets",
         Tab::Modules => "settings.tab.modules",
         Tab::Calendar => "settings.tab.calendar",
@@ -294,12 +299,13 @@ enum Custom {
     Modules,
     Recipes,
     Weather,
-    Prayer,
     Update,
     Diagnostics,
     Launcher,
     /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
     Screens,
+    WallpaperStatus,
+    WallpaperGallery,
 }
 
 #[derive(Clone, Copy)]
@@ -506,122 +512,6 @@ fn tint_dot(v: &str) -> Rgba {
     theme::tint_palette(v).map_or([0.92, 0.94, 0.97, 1.0], |p| [p[0][0], p[0][1], p[0][2], 1.0])
 }
 
-/// JAKIM e-Solat zones by state (« SGR01 » + its districts), checked against e-Solat on 2026-12-12.
-const JAKIM_STATES: &[&str] = &["JHR", "KDH", "KTN", "MLK", "NGS", "PHG", "PLS", "PNG", "PRK", "SBH", "SGR", "SWK", "TRG", "WLY"];
-const JAKIM_JHR: &[&str] = &["JHR01", "JHR02", "JHR03", "JHR04"];
-const JAKIM_KDH: &[&str] = &["KDH01", "KDH02", "KDH03", "KDH04", "KDH05", "KDH06", "KDH07"];
-const JAKIM_KTN: &[&str] = &["KTN01", "KTN02"];
-const JAKIM_MLK: &[&str] = &["MLK01"];
-const JAKIM_NGS: &[&str] = &["NGS01", "NGS02", "NGS03"];
-const JAKIM_PHG: &[&str] = &["PHG01", "PHG02", "PHG03", "PHG04", "PHG05", "PHG06", "PHG07"];
-const JAKIM_PLS: &[&str] = &["PLS01"];
-const JAKIM_PNG: &[&str] = &["PNG01"];
-const JAKIM_PRK: &[&str] = &["PRK01", "PRK02", "PRK03", "PRK04", "PRK05", "PRK06", "PRK07"];
-const JAKIM_SBH: &[&str] = &["SBH01", "SBH02", "SBH03", "SBH04", "SBH05", "SBH06", "SBH07", "SBH08", "SBH09"];
-const JAKIM_SGR: &[&str] = &["SGR01", "SGR02", "SGR03"];
-const JAKIM_SWK: &[&str] = &["SWK01", "SWK02", "SWK03", "SWK04", "SWK05", "SWK06", "SWK07", "SWK08", "SWK09"];
-const JAKIM_TRG: &[&str] = &["TRG01", "TRG02", "TRG03", "TRG04"];
-const JAKIM_WLY: &[&str] = &["WLY01", "WLY02"];
-
-fn jakim_state_name(code: &str) -> &'static str {
-    match code {
-        "JHR" => "Johor",
-        "KDH" => "Kedah",
-        "KTN" => "Kelantan",
-        "MLK" => "Melaka",
-        "NGS" => "Negeri Sembilan",
-        "PHG" => "Pahang",
-        "PLS" => "Perlis",
-        "PNG" => "Pulau Pinang",
-        "PRK" => "Perak",
-        "SBH" => "Sabah",
-        "SGR" => "Selangor",
-        "SWK" => "Sarawak",
-        "TRG" => "Terengganu",
-        "WLY" => "Wilayah Persekutuan",
-        _ => "",
-    }
-}
-
-/// « SGR01 · Gombak, Petaling… »: the zone code and its districts.
-fn jakim_zone_name(code: &str) -> &'static str {
-    match code {
-        "JHR01" => "JHR01 · Pulau Aur, Pemanggil",
-        "JHR02" => "JHR02 · Johor Bahru, Kota Tinggi, Mersing, Kulai",
-        "JHR03" => "JHR03 · Kluang, Pontian",
-        "JHR04" => "JHR04 · Batu Pahat, Muar, Segamat, Tangkak",
-        "KDH01" => "KDH01 · Kota Setar, Kubang Pasu, Pokok Sena",
-        "KDH02" => "KDH02 · Kuala Muda, Yan, Pendang",
-        "KDH03" => "KDH03 · Padang Terap, Sik",
-        "KDH04" => "KDH04 · Baling",
-        "KDH05" => "KDH05 · Bandar Baharu, Kulim",
-        "KDH06" => "KDH06 · Langkawi",
-        "KDH07" => "KDH07 · Puncak Gunung Jerai",
-        "KTN01" => "KTN01 · Kota Bharu, Bachok, Machang, Pasir Mas, Tumpat, Kuala Krai",
-        "KTN02" => "KTN02 · Gua Musang, Jeli, Lojing",
-        "MLK01" => "MLK01 · Melaka",
-        "NGS01" => "NGS01 · Tampin, Jempol",
-        "NGS02" => "NGS02 · Jelebu, Kuala Pilah, Rembau",
-        "NGS03" => "NGS03 · Port Dickson, Seremban",
-        "PHG01" => "PHG01 · Pulau Tioman",
-        "PHG02" => "PHG02 · Kuantan, Pekan, Muadzam Shah",
-        "PHG03" => "PHG03 · Jerantut, Temerloh, Maran, Bera",
-        "PHG04" => "PHG04 · Bentong, Lipis, Raub",
-        "PHG05" => "PHG05 · Genting Sempah, Janda Baik, Bukit Tinggi",
-        "PHG06" => "PHG06 · Cameron Highlands, Genting Highlands, Bukit Fraser",
-        "PHG07" => "PHG07 · Rompin",
-        "PLS01" => "PLS01 · Kangar, Padang Besar, Arau",
-        "PNG01" => "PNG01 · Pulau Pinang",
-        "PRK01" => "PRK01 · Tapah, Slim River, Tanjung Malim",
-        "PRK02" => "PRK02 · Kuala Kangsar, Sg. Siput, Ipoh, Batu Gajah, Kampar",
-        "PRK03" => "PRK03 · Lenggong, Pengkalan Hulu, Grik",
-        "PRK04" => "PRK04 · Temengor, Belum",
-        "PRK05" => "PRK05 · Teluk Intan, Bagan Datuk, Seri Iskandar, Lumut, Sitiawan",
-        "PRK06" => "PRK06 · Selama, Taiping, Bagan Serai, Parit Buntar",
-        "PRK07" => "PRK07 · Bukit Larut",
-        "SBH01" => "SBH01 · Sandakan (Timur), Sukau",
-        "SBH02" => "SBH02 · Beluran, Telupid, Sandakan (Barat)",
-        "SBH03" => "SBH03 · Lahad Datu, Kunak, Semporna, Tawau (Timur)",
-        "SBH04" => "SBH04 · Tawau, Balong, Merotai, Kalabakan",
-        "SBH05" => "SBH05 · Kudat, Kota Marudu, Pitas, Pulau Banggi",
-        "SBH06" => "SBH06 · Gunung Kinabalu",
-        "SBH07" => "SBH07 · Kota Kinabalu, Ranau, Kota Belud, Tuaran, Papar",
-        "SBH08" => "SBH08 · Keningau, Tambunan, Nabawan, Pensiangan",
-        "SBH09" => "SBH09 · Beaufort, Kuala Penyu, Sipitang, Tenom",
-        "SGR01" => "SGR01 · Gombak, Petaling, Sepang, Hulu Langat, Hulu Selangor, Shah Alam",
-        "SGR02" => "SGR02 · Kuala Selangor, Sabak Bernam",
-        "SGR03" => "SGR03 · Klang, Kuala Langat",
-        "SWK01" => "SWK01 · Limbang, Lawas, Sundar, Trusan",
-        "SWK02" => "SWK02 · Miri, Niah, Bekenu, Sibuti, Marudi",
-        "SWK03" => "SWK03 · Bintulu, Belaga, Tatau, Sebauh",
-        "SWK04" => "SWK04 · Sibu, Mukah, Dalat, Song, Kanowit, Kapit",
-        "SWK05" => "SWK05 · Sarikei, Matu, Julau, Daro, Bintangor",
-        "SWK06" => "SWK06 · Sri Aman, Lubok Antu, Betong, Saratok",
-        "SWK07" => "SWK07 · Serian, Simunjan, Samarahan, Sebuyau",
-        "SWK08" => "SWK08 · Kuching, Bau, Lundu, Sematan",
-        "SWK09" => "SWK09 · Kampung Patarikan",
-        "TRG01" => "TRG01 · Kuala Terengganu, Marang, Kuala Nerus",
-        "TRG02" => "TRG02 · Besut, Setiu",
-        "TRG03" => "TRG03 · Hulu Terengganu",
-        "TRG04" => "TRG04 · Dungun, Kemaman",
-        "WLY01" => "WLY01 · Kuala Lumpur, Putrajaya",
-        "WLY02" => "WLY02 · Labuan",
-        _ => "",
-    }
-}
-
-/// Aladhan methods offered for a city (`PRAYER_METHODS`).
-fn method_name(id: &str) -> &'static str {
-    match id {
-        "3" => "MWL",
-        "12" => "UOIF (France)",
-        "2" => "ISNA",
-        "4" => "Umm al-Qura",
-        "17" => "JAKIM (Malaysia)",
-        _ => "",
-    }
-}
-
 fn clock_label<const N: usize>(s: &Settings) -> String {
     s.world_clocks.get(N).map(|c| c.label.clone()).unwrap_or_default()
 }
@@ -655,17 +545,6 @@ const AI_ACCOUNTS: [Account; 6] = [
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
     ("DeepSeek", &[("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
-];
-const OTHER_ACCOUNTS: [Account; 9] = [
-    ("Stripe", &[("stripe_api_key", "account.stripe.key")], None),
-    ("Polar", &[("polar_access_token", "account.polar.token")], None),
-    ("Dodo Payments", &[("dodo_api_key", "account.apiKey")], None),
-    ("DataFast", &[("datafast_api_key", "account.datafast.key")], None),
-    ("Gmail", &[("gmail_oauth_token", "account.gmail.oauth"), ("gmail_app_password", "account.gmail.appPassword")], None),
-    ("X", &[("x_bearer_token", "account.x.token")], None),
-    ("YouTube", &[("youtube_api_key", "account.youtube.key")], None),
-    ("Instagram", &[("instagram_access_token", "account.instagram.token")], None),
-    ("GitHub", &[("github_token", "account.github.token")], None),
 ];
 
 /// A starter recipe (`STARTER_RECIPES` in recipes.ts): look + layout in one click.
@@ -707,7 +586,6 @@ pub const RECIPES: [Recipe; 3] = [
             ("search", "2x1"),
             ("apps", "auto"),
             ("desktops", "2x1"),
-            ("github", "3x1"),
             ("claude", "2x1"),
             ("cpu", "1x1"),
             ("gpu", "1x1"),
@@ -764,7 +642,7 @@ impl Recipe {
             .iter()
             .filter(|(w, _)| *w != "battery" || battery)
             .enumerate()
-            .map(|(i, (w, span))| Item { instance: format!("{w}-{stamp:x}{i:x}"), widget: (*w).into(), span: picker::span_of(span) })
+            .map(|(i, (w, span))| Item { instance: format!("{w}-{stamp:x}{i:x}"), widget: (*w).into(), span: picker::span_of(span), width: None })
             .collect()
     }
 }
@@ -1053,7 +931,60 @@ fn build() -> Table {
         Ctl::Slider { get: |s| s.start_button_width, set: |s, v| s.start_button_width = v, min: 1.0, max: 20.0, step: 0.25, fmt: |l, v| format!("×{}", format::max_decimal(l, v, 2)) },
     );
 
-    // ------------------------------------------------ Widgets
+    // ------------------------------------------------ Wallpaper
+    b.tab = Tab::Wallpaper;
+    b.sec(K("settings.wallpaper"), None);
+    b.row(K("settings.wallpaperEnable"), Some("settings.wallpaperEnableHint"), toggle!(wallpaper.enabled));
+    b.row(Label::None, None, Ctl::Custom(Custom::WallpaperStatus)).show = |s| s.wallpaper.enabled;
+
+    b.sec(K("settings.wallpaperDisplay"), None);
+    b.row(
+        K("settings.wallpaperMode"),
+        None,
+        seg(
+            &["clone", "per_monitor"],
+            |s| s.wallpaper.multi_monitor_mode.clone(),
+            |s, v| s.wallpaper.multi_monitor_mode = v.into(),
+            |l, v| match v {
+                "per_monitor" => tr(l, "settings.wallpaperPerMonitor").into(),
+                _ => tr(l, "settings.wallpaperClone").into(),
+            },
+        ),
+    );
+    b.row(
+        K("settings.wallpaperFit"),
+        None,
+        seg(
+            &["cover", "contain", "stretch"],
+            |s| s.wallpaper.fit.clone(),
+            |s, v| s.wallpaper.fit = v.into(),
+            |l, v| match v {
+                "contain" => tr(l, "settings.wallpaperFitContain").into(),
+                "stretch" => tr(l, "settings.wallpaperFitStretch").into(),
+                _ => tr(l, "settings.wallpaperFitCover").into(),
+            },
+        ),
+    );
+
+    b.sec(K("settings.wallpaperLibrary"), None);
+    b.row(Label::None, None, Ctl::Custom(Custom::WallpaperGallery));
+
+    b.sec(K("settings.wallpaperPerf"), None);
+    b.row(
+        K("settings.wallpaperFps"),
+        None,
+        seg(
+            &["15", "30", "60", "0"],
+            |s| s.wallpaper.fps_limit.to_string(),
+            |s, v| s.wallpaper.fps_limit = v.parse().unwrap_or(60),
+            |l, v| if v == "0" { tr(l, "settings.wallpaperFpsNative").into() } else { format!("{v} FPS") },
+        ),
+    );
+    b.row(K("settings.wallpaperPauseOccluded"), Some("settings.wallpaperPauseOccludedHint"), toggle!(wallpaper.pause_on_occluded));
+    b.row(K("settings.wallpaperDeepUnload"), Some("settings.wallpaperDeepUnloadHint"), toggle!(wallpaper.deep_unload_on_game));
+    b.row(K("settings.wallpaperRamBuffer"), Some("settings.wallpaperRamBufferHint"), toggle!(wallpaper.ram_buffer_light_videos));
+    b.row(K("settings.wallpaperPauseBattery"), None, toggle!(wallpaper.pause_on_battery));
+
     // ------------------------------------------------ Music
     b.tab = Tab::Music;
     b.sec(K("settings.music"), None);
@@ -1103,39 +1034,6 @@ fn build() -> Table {
         None,
         seg(&["c", "f"], |s| (if s.providers.weather_fahrenheit { "f" } else { "c" }).into(), |s, v| s.providers.weather_fahrenheit = v == "f", |_, v| (if v == "f" { "°F" } else { "°C" }).into()),
     );
-    b.sec(K("prayer.name"), Some("prayer.setup"));
-    b.row(
-        Label::None,
-        None,
-        seg(&["mawaqit", "city"], |s| s.prayer.source.clone(), |s, v| s.prayer.source = v.into(), |l, v| tr(l, if v == "city" { "prayer.sourceCity" } else { "prayer.sourceMawaqit" }).into()),
-    );
-    b.row(Label::None, None, Ctl::Custom(Custom::Prayer));
-    b.row(K("prayer.method"), None, seg(&["3", "12", "2", "4", "17"], |s| s.prayer.method.to_string(), |s, v| s.prayer.method = v.parse().unwrap_or(3), |_, v| method_name(v).into())).show = |s| s.prayer.source == "city";
-    // JAKIM (Malaysia): the official zone, read from e-Solat; a state first, then its zones.
-    b.row(K("prayer.jakimZone"), Some("prayer.jakimZoneHint"), seg(JAKIM_STATES, |s| s.prayer.jakim_zone.get(..3).unwrap_or("").into(), |s, v| if !s.prayer.jakim_zone.starts_with(v) { s.prayer.jakim_zone = format!("{v}01") }, |_, v| jakim_state_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17;
-    b.row(Label::None, None, seg(JAKIM_JHR, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("JHR");
-    b.row(Label::None, None, seg(JAKIM_KDH, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("KDH");
-    b.row(Label::None, None, seg(JAKIM_KTN, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("KTN");
-    b.row(Label::None, None, seg(JAKIM_MLK, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("MLK");
-    b.row(Label::None, None, seg(JAKIM_NGS, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("NGS");
-    b.row(Label::None, None, seg(JAKIM_PHG, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("PHG");
-    b.row(Label::None, None, seg(JAKIM_PLS, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("PLS");
-    b.row(Label::None, None, seg(JAKIM_PNG, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("PNG");
-    b.row(Label::None, None, seg(JAKIM_PRK, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("PRK");
-    b.row(Label::None, None, seg(JAKIM_SBH, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("SBH");
-    b.row(Label::None, None, seg(JAKIM_SGR, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("SGR");
-    b.row(Label::None, None, seg(JAKIM_SWK, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("SWK");
-    b.row(Label::None, None, seg(JAKIM_TRG, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("TRG");
-    b.row(Label::None, None, seg(JAKIM_WLY, |s| s.prayer.jakim_zone.clone(), |s, v| s.prayer.jakim_zone = v.into(), |_, v| jakim_zone_name(v).into())).show = |s| s.prayer.source == "city" && s.prayer.method == 17 && s.prayer.jakim_zone.starts_with("WLY");
-    b.row(
-        K("prayer.reminder"),
-        None,
-        seg(&["0", "5", "10", "15"], |s| s.prayer.reminder_minutes.to_string(), |s, v| s.prayer.reminder_minutes = v.parse().unwrap_or(0), |l, v| {
-            if v == "0" { tr(l, "prayer.off").into() } else { ui_fill(l, "prayer.minutesShort", &[("minutes", v)]) }
-        }),
-    );
-    b.row(K("prayer.chime"), None, toggle!(prayer.chime));
-    b.row(K("prayer.native"), None, toggle!(prayer.native_toasts));
     b.sec(K("settings.worldClocks"), Some("settings.worldClocksDesc"));
     b.row(Clock(0), None, Ctl::Pair(Field { get: clock_label::<0>, set: set_clock_label::<0>, placeholder: "NYC" }, Field { get: clock_zone::<0>, set: set_clock_zone::<0>, placeholder: "America/New_York" }));
     b.row(Clock(1), None, Ctl::Pair(Field { get: clock_label::<1>, set: set_clock_label::<1>, placeholder: "LDN" }, Field { get: clock_zone::<1>, set: set_clock_zone::<1>, placeholder: "Europe/London" }));
@@ -1163,6 +1061,98 @@ fn build() -> Table {
     qt!("dark", K("settings.toggleDark"));
     b.sec(K("settings.pomodoro"), None);
     b.row(K("settings.pomodoroMinutes"), None, Ctl::Pair(number!("25", 1, 180, u32, pomodoro_focus_minutes), number!("5", 1, 60, u32, pomodoro_break_minutes)));
+    b.sec(K("settings.ping"), None);
+    b.row(
+        K("settings.pingTarget"),
+        None,
+        seg(
+            &["cloudflare", "google", "gateway", "custom"],
+            |s| match s.ping_target.as_str() {
+                "8.8.8.8" => "google".into(),
+                "gateway" => "gateway".into(),
+                "custom" => "custom".into(),
+                _ => "cloudflare".into(),
+            },
+            |s, v| {
+                s.ping_target = match v {
+                    "google" => "8.8.8.8",
+                    "gateway" => "gateway",
+                    "custom" => "custom",
+                    _ => "1.1.1.1",
+                }
+                .into();
+            },
+            |l, v| match v {
+                "cloudflare" => "1.1.1.1".into(),
+                "google" => "8.8.8.8".into(),
+                "gateway" => tr(l, "ping.gateway").into(),
+                _ => tr(l, "ping.custom").into(),
+            },
+        ),
+    );
+    b.row(K("settings.pingHost"), None, text!("example.com", ping_host)).show = |s| s.ping_target == "custom";
+    b.row(
+        K("settings.pingInterval"),
+        None,
+        seg(
+            &["1", "2", "5"],
+            |s| s.ping_interval.to_string(),
+            |s, v| s.ping_interval = lucent_core::win32::ping::normalize_interval(v.parse().unwrap_or(1)),
+            |_, v| format!("{v} s"),
+        ),
+    );
+    b.sec(K("settings.screenshot"), None);
+    b.row(K("screenshot.copyToggle"), None, toggle!(screenshot_copy));
+    b.row(K("screenshot.saveToggle"), None, toggle!(screenshot_save));
+    b.row(K("settings.screenshotFolder"), None, text!("Pictures\\Screenshots", screenshot_folder));
+    let hk_label = |l: Lang, v: &str| -> String {
+        match v {
+            "off" | "" => tr(l, "settings.hotkeyOff").into(),
+            "alt+shift+s" => "Alt+Shift+S".into(),
+            "ctrl+shift+s" => "Ctrl+Shift+S".into(),
+            "ctrl+alt+s" => "Ctrl+Alt+S".into(),
+            "printscreen" => "PrintScreen".into(),
+            "alt+shift+o" => "Alt+Shift+O".into(),
+            "ctrl+shift+o" => "Ctrl+Shift+O".into(),
+            "ctrl+alt+o" => "Ctrl+Alt+O".into(),
+            "alt+shift+c" => "Alt+Shift+C".into(),
+            "ctrl+shift+c" => "Ctrl+Shift+C".into(),
+            "ctrl+alt+c" => "Ctrl+Alt+C".into(),
+            other => other.into(),
+        }
+    };
+    b.row(
+        K("settings.screenshotHotkey"),
+        None,
+        seg(
+            &["off", "alt+shift+s", "ctrl+shift+s", "ctrl+alt+s", "printscreen"],
+            |s| if s.screenshot_hotkey.is_empty() { "off".into() } else { s.screenshot_hotkey.clone() },
+            |s, v| s.screenshot_hotkey = if v == "off" { String::new() } else { v.into() },
+            hk_label,
+        ),
+    );
+    b.row(
+        K("settings.screenshotOcrHotkey"),
+        None,
+        seg(
+            &["off", "alt+shift+o", "ctrl+shift+o", "ctrl+alt+o"],
+            |s| if s.screenshot_ocr_hotkey.is_empty() { "off".into() } else { s.screenshot_ocr_hotkey.clone() },
+            |s, v| s.screenshot_ocr_hotkey = if v == "off" { String::new() } else { v.into() },
+            hk_label,
+        ),
+    );
+    b.row(
+        K("settings.screenshotPickerHotkey"),
+        None,
+        seg(
+            &["off", "alt+shift+c", "ctrl+shift+c", "ctrl+alt+c"],
+            |s| if s.screenshot_picker_hotkey.is_empty() { "off".into() } else { s.screenshot_picker_hotkey.clone() },
+            |s, v| s.screenshot_picker_hotkey = if v == "off" { String::new() } else { v.into() },
+            hk_label,
+        ),
+    );
+    b.sec(K("settings.phoneLink"), None);
+    b.row(K("settings.phoneLinkFolder"), None, text!("Downloads\\Lucent", phone_link_folder));
 
     // ------------------------------------------------ Modules & recipes
     b.tab = Tab::Modules;
@@ -1188,31 +1178,10 @@ fn build() -> Table {
             b.row(K(label), None, Ctl::Secret(secret));
         }
     }
-    b.sec(K("settings.otherAccounts"), None);
-    for (name, fields, note) in OTHER_ACCOUNTS {
-        b.sec(Raw(name), note);
-        for (secret, label) in fields {
-            b.row(K(label), None, Ctl::Secret(secret));
-        }
-    }
 
     // ------------------------------------------------ Integrations
     b.tab = Tab::Integrations;
-    b.sec(K("settings.handles"), None);
-    b.row(K("settings.leetcodeUser"), None, text!("username", providers.leetcode_username));
-    b.row(K("settings.githubUser"), Some("settings.githubUserHint"), text!("octocat", providers.github_username));
-    b.row(K("settings.xHandle"), None, text!("@handle", providers.x_username));
-    b.row(K("settings.youtubeChannel"), Some("settings.youtubeChannelHint"), text!("UC… / @handle", providers.youtube_channel_id));
-    b.row(K("settings.instagramId"), Some("settings.instagramIdHint"), text!("1784…", providers.instagram_user_id));
-    b.row(K("settings.tiktokHandle"), Some("settings.tiktokHandleHint"), text!("@handle", providers.tiktok_username));
-    b.row(K("settings.gmailAddress"), Some("settings.gmailAddressHint"), text!("you@gmail.com", providers.gmail_address));
-    b.sec(K("settings.apiCounter"), Some("settings.apiCounterDesc"));
-    b.row(K("settings.endpointUrl"), None, text!("https://…", providers.api_counter_url));
-    b.row(K("settings.jsonPath"), None, text!("data.count", providers.api_counter_json_path));
-    b.row(K("settings.label"), None, text!("Signups", providers.api_counter_label));
-    b.row(K("settings.bearerToken"), None, Ctl::Secret("api_counter_token"));
     b.sec(K("settings.goals"), None);
-    b.row(K("settings.revenueGoal"), Some("settings.revenueGoalHint"), Ctl::Text(number!("0", 0, 1.0e12, f64, providers.revenue_goal)));
     b.row(K("settings.deepseekBudget"), Some("settings.deepseekBudgetHint"), Ctl::Text(number!("0", 0, 1.0e9, f64, providers.deepseek_budget)));
     b.row(K("settings.grokBudget"), None, Ctl::Text(number!("0", 0, 1.0e9, f64, providers.grok_budget)));
 
@@ -1234,17 +1203,6 @@ fn build() -> Table {
         Ctl::Slider { get: |s| s.automations.ai_limit_warning.critical_percent, set: |s, v| s.automations.ai_limit_warning.critical_percent = v, min: 50.0, max: 100.0, step: 1.0, fmt: format::percent },
     );
     b.row(K("settings.horizon"), None, Ctl::Text(number!("6", 0, 168, f64, automations.ai_limit_warning.horizon_hours)));
-    b.sec(K("settings.rule3"), Some("settings.rule3Desc"));
-    b.row(K("common.enabled"), None, Ctl::Rule("revenueMilestone", |s| s.automations.revenue_milestone.enabled, |s, v| s.automations.revenue_milestone.enabled = v));
-    b.row(
-        K("settings.milestones"),
-        Some("settings.milestonesHint"),
-        Ctl::Text(Field {
-            get: |s| s.automations.revenue_milestone.milestones.iter().map(|m| show_num(*m)).collect::<Vec<_>>().join(", "),
-            set: |s, v| s.automations.revenue_milestone.milestones = v.split([',', ';']).filter_map(parse).filter(|m| *m > 0.0).collect(),
-            placeholder: "1000, 5000, 10000",
-        }),
-    );
     b.sec(K("settings.rule4"), Some("settings.rule4Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("renewalReminder", |s| s.automations.renewal_reminder.enabled, |s, v| s.automations.renewal_reminder.enabled = v));
     b.row(K("settings.lookAhead"), None, Ctl::Text(number!("24", 1, 720, f64, automations.renewal_reminder.hours)));
@@ -1409,10 +1367,9 @@ enum Focus {
     Launcher,
 }
 
-/// A city or mosque found by the place search.
+/// A city found by the place search.
 enum Place {
     City { name: String, lat: f64, lon: f64 },
-    Mosque { slug: String, name: String },
 }
 
 /// A row's size: inline (control at the reading end) or the control below its label.
@@ -1458,6 +1415,10 @@ struct State {
     hwnd: isize,
     /// Wrapped lines by text and width (hints, descriptions): measured once.
     wraps: HashMap<(String, u32), Vec<String>>,
+    /// Wallpaper gallery filter: 0 = All, 1 = Built-in, 2 = Video, 3 = Shaders, 4 = Images.
+    wp_filter: u8,
+    /// Selected monitor index when `multi_monitor_mode == "per_monitor"`.
+    wp_monitor: usize,
 }
 
 pub struct SettingsPanel {
@@ -1509,6 +1470,8 @@ impl SettingsPanel {
             secrets,
             hwnd,
             wraps: HashMap::new(),
+            wp_filter: 0,
+            wp_monitor: 0,
         };
         Ok(SettingsPanel { panel, st, wake: None, access })
     }
@@ -1971,25 +1934,13 @@ impl State {
         row.hint.map(|h| (tr(lang, h).to_string(), false))
     }
 
-    fn place_results(&self, kind: Custom, s: &Settings, c: &Ctx) -> (Vec<(String, String, Place)>, bool) {
+    fn place_results(&self, _kind: Custom, _s: &Settings, c: &Ctx) -> (Vec<(String, String, Place)>, bool) {
         let q = self.place.trim();
         if q.chars().count() < 2 {
             return (Vec::new(), false);
         }
-        if kind == Custom::Prayer && s.prayer.source == "mawaqit" {
-            if let Some(slug) = prayer_times::mawaqit_slug(q) {
-                return (vec![(slug.clone(), "mawaqit.net".into(), Place::Mosque { name: slug.clone(), slug })], false);
-            }
-            let v = c.data.get("mosques");
-            if text(v, "query") != q {
-                return (Vec::new(), false);
-            }
-            let found = list(v, "list").iter().map(|m| (text(m, "name").to_string(), text(m, "location").to_string(), Place::Mosque { slug: text(m, "slug").into(), name: text(m, "name").into() })).collect();
-            return (found, !v["error"].is_null());
-        }
         let v = c.data.get("geocode");
-        let target = if kind == Custom::Prayer { "prayer" } else { "weather" };
-        if text(v, "target") != target || text(v, "query") != q {
+        if text(v, "target") != "weather" || text(v, "query") != q {
             return (Vec::new(), false);
         }
         let found = list(v, "places")
@@ -2003,21 +1954,13 @@ impl State {
         (found, !v["error"].is_null())
     }
 
-    fn search_place(&self, s: &Settings, p: &mut Pending, lang: Lang) {
-        let Some(Focus::Place(kind)) = self.focus else { return };
+    fn search_place(&self, _s: &Settings, p: &mut Pending, lang: Lang) {
+        let Some(Focus::Place(_)) = self.focus else { return };
         let q = self.place.trim().to_string();
         if q.chars().count() < 2 {
             return;
         }
-        match kind {
-            Custom::Prayer if s.prayer.source == "mawaqit" => {
-                if prayer_times::mawaqit_slug(&q).is_none() {
-                    p.acts.push(Act::Mosques(q));
-                }
-            }
-            Custom::Prayer => p.acts.push(Act::Geocode("prayer", q, lang.code())),
-            _ => p.acts.push(Act::Geocode("weather", q, lang.code())),
-        }
+        p.acts.push(Act::Geocode("weather", q, lang.code()));
     }
 
     /// The control's own size when it sits beside its label.
@@ -2086,7 +2029,19 @@ impl State {
             }
             Custom::Diagnostics => crate::diag::summary(s, c.lang).len() as f32 * 22.0 + 10.0 + PILL_H,
             Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
-            Custom::Weather | Custom::Prayer => {
+            Custom::WallpaperStatus => {
+                let st = c.data.get("wallpaper:status");
+                let has_err = !text(st, "error").is_empty();
+                if has_err { 44.0 } else { 22.0 }
+            }
+            Custom::WallpaperGallery => {
+                let items = self.filtered_wallpapers(c);
+                let per_mon_h = if s.wallpaper.multi_monitor_mode == "per_monitor" && self.screens > 1 { PILL_H + 10.0 } else { 0.0 };
+                let notice_h = if !c.data.get("wallpaper:notice").is_null() { 26.0 } else { 0.0 };
+                let rows = items.len().div_ceil(3).max(1) as f32;
+                per_mon_h + PILL_H + 10.0 + PILL_H + 12.0 + notice_h + rows * 144.0
+            }
+            Custom::Weather => {
                 let mut h = 22.0 + FIELD_H;
                 if self.focus == Some(Focus::Place(k)) {
                     let (found, error) = self.place_results(k, s, c);
@@ -2185,6 +2140,9 @@ impl State {
             if self.tab == Tab::Gaming {
                 p.acts.push(Act::Poke(Need::Games));
                 p.acts.push(Act::GameHidden);
+            }
+            if self.tab == Tab::Wallpaper {
+                p.acts.push(Act::WallpaperList);
             }
             ui.input.scroll.remove(&id);
         }
@@ -2537,6 +2495,238 @@ impl State {
         }
     }
 
+    fn filtered_wallpapers<'d>(&self, c: &Ctx<'d>) -> Vec<&'d serde_json::Value> {
+        let all = c.data.get("wallpaper:library").as_array().map_or(&[][..], Vec::as_slice);
+        all.iter()
+            .filter(|e| match self.wp_filter {
+                1 => e.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false),
+                2 => text(e, "kind") == "video",
+                3 => text(e, "kind") == "shader",
+                4 => matches!(text(e, "kind"), "staticImage" | "animatedImage"),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Live status strip inside Settings › Wallpaper (active screens, pause reason, RAM-buffered videos, errors).
+    fn wallpaper_status_block(&self, ui: &mut Ui, r: [f32; 4], c: &Ctx) {
+        let t = ui.t().clone();
+        let st = c.data.get("wallpaper:status");
+        let active = st.get("activeMonitors").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = st.get("totalMonitors").and_then(|v| v.as_u64()).unwrap_or(0);
+        let ram = st.get("ramBuffered").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mode = text(st, "attachMode");
+        let paused = text(st, "pausedReason");
+        let err = text(st, "error");
+
+        let dot_color = if !err.is_empty() {
+            theme::rgba(0xFF, 0x6B, 0x6B, 1.0)
+        } else if active > 0 {
+            theme::rgba(0x34, 0xC7, 0x59, 1.0)
+        } else {
+            theme::rgba(0xFF, 0x9F, 0x0A, 1.0)
+        };
+        let mut summary = if active > 0 {
+            format!("Active · {active}/{total} screen(s)")
+        } else if !paused.is_empty() {
+            format!("Paused ({paused}) · 0% GPU")
+        } else {
+            "Starting…".into()
+        };
+        if ram > 0 {
+            summary.push_str(&format!(" · {ram} in RAM"));
+        }
+        if !mode.is_empty() {
+            summary.push_str(&format!(" · {mode}"));
+        }
+        ui.quad(Quad::new(ui.at(r, 0.0, 8.0), r[1] + 7.0, 8.0, 8.0, dot_color).radius(4.0));
+        ui.label(&summary, 12.0, 500, ui.at(r, 14.0, r[2] - 14.0), r[2] - 14.0, r[1] + 11.0, Align::Start, t.text);
+        if !err.is_empty() {
+            ui.label(err, 11.5, 400, r[0], r[2], r[1] + 32.0, Align::Start, theme::rgba(0xFF, 0x6B, 0x6B, 1.0));
+        }
+    }
+
+    /// Settings › Wallpaper › Library: monitor selector (in per-monitor mode), import actions, filters, and 3-column grid.
+    fn wallpaper_gallery_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let lang = c.lang;
+        let t = ui.t().clone();
+        let mut y = r[1];
+
+        // 1. Monitor selector when editing per-monitor wallpapers.
+        if s.wallpaper.multi_monitor_mode == "per_monitor" && self.screens > 1 {
+            if self.wp_monitor >= self.screens {
+                self.wp_monitor = 0;
+            }
+            let mon_items: Vec<(String, Option<Rgba>, bool)> = (0..self.screens)
+                .map(|i| (format!("{} {}", screens_text(lang, 3), i + 1), None, self.wp_monitor == i))
+                .collect();
+            if let Some(idx) = pills(ui, [r[0], y, r[2], PILL_H], &mon_items, false) {
+                self.wp_monitor = idx;
+            }
+            y += PILL_H + 10.0;
+        }
+
+        // 2. Import actions: local file picker + Steam Workshop scanner.
+        let add_lbl = tr(lang, "settings.wallpaperAdd").to_string();
+        let steam_lbl = tr(lang, "settings.wallpaperSteamImport").to_string();
+        if let Some(hit) = pills(ui, [r[0], y, r[2], PILL_H], &[(add_lbl.clone(), None, true), (steam_lbl, None, false)], false) {
+            if hit == 0 {
+                p.acts.push(Act::WallpaperPick(self.hwnd, add_lbl.trim_end_matches('…').to_string()));
+            } else {
+                p.acts.push(Act::WallpaperSteamImport);
+            }
+        }
+        y += PILL_H + 10.0;
+
+        // 3. Filter pills.
+        let filters: Vec<(String, Option<Rgba>, bool)> = [
+            "settings.wallpaperFilterAll",
+            "settings.wallpaperFilterBuiltin",
+            "settings.wallpaperFilterVideo",
+            "settings.wallpaperFilterShader",
+            "settings.wallpaperFilterImage",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (tr(lang, k).to_string(), None, self.wp_filter as usize == i))
+        .collect();
+        if let Some(idx) = pills(ui, [r[0], y, r[2], PILL_H], &filters, false) {
+            self.wp_filter = idx as u8;
+        }
+        y += PILL_H + 12.0;
+
+        // 4. Optional import/error notice.
+        let notice = c.data.get("wallpaper:notice");
+        if !notice.is_null() {
+            let err = text(notice, "error");
+            let msg = if !err.is_empty() {
+                (err.to_string(), theme::rgba(0xFF, 0x6B, 0x6B, 1.0))
+            } else {
+                let imp = notice.get("imported").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ex = notice.get("skippedExisting").and_then(|v| v.as_u64()).unwrap_or(0);
+                let unsup = notice.get("skippedUnsupported").and_then(|v| v.as_u64()).unwrap_or(0);
+                let first_err = notice.get("errors").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+                if imp == 0 && !first_err.is_empty() {
+                    (first_err.to_string(), theme::rgba(0xFF, 0x9F, 0x0A, 1.0))
+                } else {
+                    (format!("Steam Workshop: +{imp} imported · {ex} already in library · {unsup} web/preset skipped"), theme::rgba(0x34, 0xC7, 0x59, 1.0))
+                }
+            };
+            ui.label(&msg.0, 11.5, 500, r[0], r[2], y + 9.0, Align::Start, msg.1);
+            y += 26.0;
+        }
+
+        // 5. 3-column gallery grid.
+        let items = self.filtered_wallpapers(c);
+        if items.is_empty() {
+            ui.label("No wallpapers in this category yet.", 12.0, 400, r[0], r[2], y + 32.0, Align::Center, t.muted);
+            return;
+        }
+
+        let active_id: Option<String> = if s.wallpaper.multi_monitor_mode == "per_monitor" {
+            let key = self.wp_monitor.to_string();
+            s.wallpaper.per_monitor.get(&key).cloned().or_else(|| s.wallpaper.active_id.clone())
+        } else {
+            s.wallpaper.active_id.clone()
+        };
+
+        let cols = 3usize;
+        let gap = 10.0;
+        let card_w = ((r[2] - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+        let card_h = 134.0;
+        let thumb_h = 96.0;
+
+        for (idx, item) in items.iter().enumerate() {
+            let col = idx % cols;
+            let row_idx = idx / cols;
+            let cx = ui.at(r, col as f32 * (card_w + gap), card_w);
+            let cy = y + row_idx as f32 * (card_h + gap);
+            let card = [cx, cy, card_w, card_h];
+            let id = text(item, "id");
+            let name = text(item, "name");
+            let kind = text(item, "kind");
+            let file_name = text(item, "fileName");
+            let thumb = text(item, "thumbName");
+            let builtin = item.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_active = active_id.as_deref() == Some(id);
+
+            let hovered = ui.hovered(card);
+            let bg = if hovered { t.card_hover } else { t.track };
+            let mut quad = Quad::new(card[0], card[1], card[2], card[3], bg).radius(10.0);
+            if is_active {
+                quad = quad.border(2.0, t.accent);
+            }
+            ui.quad(quad);
+
+            let thumb_rect = [card[0] + 4.0, card[1] + 4.0, card[2] - 8.0, thumb_h];
+            let mut drawn = false;
+            // Only request GPU picture layers for cards currently inside the visible Settings scroll pane
+            // so scrolling through 20+ wallpapers never thrashes the 16-layer picture atlas.
+            let in_view = cy + card_h >= 0.0 && cy <= 760.0;
+            if in_view && !thumb.is_empty() {
+                let pkey = format!("wpthumb:{thumb}");
+                drawn = ui.picture(&pkey, &pkey, thumb_rect, true, 7.0);
+            }
+            if !drawn {
+                // Smooth fallback card tint matching the built-in shader or wallpaper kind.
+                let placeholder = match id {
+                    "builtin:liquid-ribbon" => theme::rgba(0x0B, 0x0C, 0x0F, 1.0),
+                    "builtin:obsidian-liquid" => theme::rgba(0x16, 0x24, 0x3E, 1.0),
+                    "builtin:aurora-flow" => theme::rgba(0x10, 0x3A, 0x3B, 1.0),
+                    "builtin:midnight-mesh" => theme::rgba(0x2D, 0x1D, 0x45, 1.0),
+                    "builtin:starfield-drift" => theme::rgba(0x0D, 0x12, 0x26, 1.0),
+                    _ => theme::rgba(0x1E, 0x22, 0x2D, 1.0),
+                };
+                ui.quad(Quad::new(thumb_rect[0], thumb_rect[1], thumb_rect[2], thumb_rect[3], placeholder).radius(7.0));
+            }
+
+            // Type badge pill at top-left of thumbnail.
+            let badge = match kind {
+                "video" => if file_name.to_ascii_lowercase().ends_with(".webm") { "WEBM" } else if file_name.to_ascii_lowercase().ends_with(".mov") { "MOV" } else { "MP4" },
+                "shader" => "WGSL",
+                "animatedImage" => if file_name.to_ascii_lowercase().ends_with(".webp") { "WEBP" } else { "GIF" },
+                _ => "IMG",
+            };
+            let bw = ui.measure(badge, 9.5, 600) + 12.0;
+            let bx = thumb_rect[0] + 6.0;
+            let by = thumb_rect[1] + 6.0;
+            ui.quad(Quad::new(bx, by, bw, 18.0, [0.04, 0.05, 0.08, 0.78]).radius(5.0));
+            ui.label(badge, 9.5, 600, bx, bw, by + 9.0, Align::Center, [0.95, 0.96, 1.0, 1.0]);
+
+            // Delete button on user wallpapers.
+            let mut deleted = false;
+            if !builtin {
+                let del_r = [thumb_rect[0] + thumb_rect[2] - 24.0, thumb_rect[1] + 4.0, 20.0, 20.0];
+                if hovered || ui.hovered(del_r) {
+                    ui.quad(Quad::new(del_r[0], del_r[1], del_r[2], del_r[3], [0.06, 0.06, 0.08, 0.82]).radius(10.0));
+                    if ui.icon_button(del_r, glyph::CLOSE, 9.0, [0.95, 0.95, 0.98, 1.0], None) {
+                        p.acts.push(Act::WallpaperDelete(id.to_string()));
+                        if s.wallpaper.active_id.as_deref() == Some(id) {
+                            s.wallpaper.active_id = Some("builtin:obsidian-liquid".into());
+                            p.changed = true;
+                        }
+                        s.wallpaper.per_monitor.retain(|_, v| v != id);
+                        deleted = true;
+                    }
+                }
+            }
+
+            // Title row below thumbnail.
+            let title_y = card[1] + thumb_h + 21.0;
+            ui.label(name, 11.5, if is_active { 600 } else { 500 }, card[0] + 8.0, card[2] - 16.0, title_y, Align::Start, if is_active { t.accent } else { t.text });
+
+            if !deleted && ui.clicked(card) {
+                if s.wallpaper.multi_monitor_mode == "per_monitor" {
+                    s.wallpaper.per_monitor.insert(self.wp_monitor.to_string(), id.to_string());
+                } else {
+                    s.wallpaper.active_id = Some(id.to_string());
+                }
+                s.wallpaper.enabled = true;
+                p.changed = true;
+            }
+        }
+    }
+
     /// Settings › About › Updates: the version, the state of the last check / download (`update` topic), the release
     /// notes, the download bar and the one action that fits the state.
     fn update_block(&mut self, ui: &mut Ui, r: [f32; 4], c: &Ctx, p: &mut Pending) {
@@ -2635,6 +2825,8 @@ impl State {
             }
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
+            Custom::WallpaperStatus => self.wallpaper_status_block(ui, r, c),
+            Custom::WallpaperGallery => self.wallpaper_gallery_block(ui, r, s, c, p),
             Custom::Screens => {
                 if !s.bars_per_screen || self.screens < 2 {
                     return;
@@ -2695,22 +2887,14 @@ impl State {
                     }
                 }
             }
-            Custom::Weather | Custom::Prayer => {
-                let prayer = k == Custom::Prayer;
-                let mawaqit = prayer && s.prayer.source == "mawaqit";
-                let current = if !prayer {
-                    let pr = &s.providers;
-                    if pr.weather_city.is_empty() { String::new() } else { format!("{} · {}, {}", pr.weather_city, format::decimal(lang, pr.weather_latitude, 2), format::decimal(lang, pr.weather_longitude, 2)) }
-                } else if mawaqit {
-                    s.prayer.mosque_name.clone()
-                } else {
-                    s.prayer.city.clone()
-                };
+            Custom::Weather => {
+                let pr = &s.providers;
+                let current = if pr.weather_city.is_empty() { String::new() } else { format!("{} · {}, {}", pr.weather_city, format::decimal(lang, pr.weather_latitude, 2), format::decimal(lang, pr.weather_longitude, 2)) };
                 ui.label(&current, 12.0, 500, r[0], r[2], r[1] + 9.0, Align::Start, t.muted);
                 let f = [r[0], r[1] + 22.0, r[2], FIELD_H];
                 let focus = Focus::Place(k);
                 let focused = self.focus == Some(focus);
-                let placeholder = tr(lang, if !prayer { "weather.searchCity" } else if mawaqit { "prayer.searchMosque" } else { "prayer.searchCity" });
+                let placeholder = tr(lang, "weather.searchCity");
                 ui.text_field(f, if focused { &self.place } else { "" }, placeholder, focused.then_some(&mut self.caret), 12.5);
                 if ui.clicked(f) && !focused {
                     self.place.clear();
@@ -2733,24 +2917,13 @@ impl State {
                 }
                 if error {
                     let y = f[1] + FIELD_H + 4.0 + found.len().min(5) as f32 * 34.0 + 11.0;
-                    let note = if mawaqit { tr(lang, "prayer.pasteLink") } else { tr(lang, "settings.status.error") };
-                    ui.label(note, 11.5, 400, r[0], r[2], y, Align::Start, t.muted);
+                    ui.label(tr(lang, "settings.status.error"), 11.5, 400, r[0], r[2], y, Align::Start, t.muted);
                 }
                 if let Some(n) = pick {
                     match found.into_iter().nth(n).map(|x| x.2) {
-                        Some(Place::City { name, lat, lon }) if prayer => {
-                            s.prayer.source = "city".into();
-                            s.prayer.city = name;
-                            (s.prayer.latitude, s.prayer.longitude) = (lat, lon);
-                        }
                         Some(Place::City { name, lat, lon }) => {
                             s.providers.weather_city = name;
                             (s.providers.weather_latitude, s.providers.weather_longitude) = (lat, lon);
-                        }
-                        Some(Place::Mosque { slug, name }) => {
-                            s.prayer.source = "mawaqit".into();
-                            s.prayer.mosque_slug = slug;
-                            s.prayer.mosque_name = name;
                         }
                         None => return,
                     }
@@ -2831,13 +3004,13 @@ mod tests {
             }
         }
         // Raw text is the same in every language: names only (French settings showed up in all of them).
-        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain(OTHER_ACCOUNTS.iter().map(|a| a.0)).chain([LAUNCHER, "Lucent Obsidian", "Wi-Fi", "Bluetooth"]).collect();
+        let names: Vec<&str> = AI_ACCOUNTS.iter().map(|a| a.0).chain([LAUNCHER, "Lucent Obsidian", "Wi-Fi", "Bluetooth", "GitHub"]).collect();
         for l in tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)) {
             if let Label::Raw(text) = l {
                 assert!(names.contains(&text), "« {text} » is not translated");
             }
         }
-        for k in ["common.test", "common.save", "settings.secret.stored", "settings.secret.paste", "settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "prayer.pasteLink", "prayer.searchMosque", "prayer.searchCity", "weather.searchCity"] {
+        for k in ["common.test", "common.save", "settings.secret.stored", "settings.secret.paste", "settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "weather.searchCity"] {
             assert!(has(k), "{k}");
         }
         for (g, _) in NAV {

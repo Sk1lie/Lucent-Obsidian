@@ -5,15 +5,13 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::storage::settings::{AiLimitRule, Automations, PreMeetingRule, RenewalRule};
 
-/// `kv` keys: alerts already shown, AI burn samples, the last 30-day revenue per provider.
+/// `kv` keys: alerts already shown, AI burn samples.
 pub const KV_FIRED: &str = "toast_fired";
 pub const KV_BURN: &str = "automation_burn";
-pub const KV_REVENUE: &str = "automation_revenue";
 
 /// Fired keys are forgotten after 45 days (`pruneFired`).
 const KEEP_MS: i64 = 45 * 86_400_000;
@@ -302,45 +300,6 @@ pub fn next_check(events: &[Upcoming], rules: &Automations, now: DateTime<Local>
     events.iter().flat_map(lead).filter(|t| *t > now).min()
 }
 
-// ------------------------------------------------------------------------------------------------ revenue
-
-/// The providers whose 30-day revenue the milestone rule watches (`RENEWAL_REVENUE_PROVIDERS`).
-pub const REVENUE_PROVIDERS: [&str; 3] = ["stripe", "polar", "dodo"];
-
-/// Rule 3: the largest milestone crossed upward between two readings.
-pub fn milestone_crossed(previous: f64, total: f64, milestones: &[f64]) -> Option<f64> {
-    milestones.iter().copied().filter(|&m| previous < m && total >= m).fold(None, |best, m| Some(best.map_or(m, |b: f64| b.max(m))))
-}
-
-/// A crossed milestone celebrates again after 30 days.
-pub fn revenue_bucket(now_ms: i64) -> i64 {
-    now_ms.div_euclid(30 * 86_400_000)
-}
-
-/// The last 30-day revenue per provider (`kv.automation_revenue`).
-#[derive(Default, Debug, Serialize, Deserialize)]
-pub struct Revenue {
-    pub last: HashMap<String, f64>,
-    #[serde(skip)]
-    dirty: bool,
-}
-
-impl Revenue {
-    pub fn load(json: Option<&str>) -> Revenue {
-        Revenue { last: json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default(), dirty: false }
-    }
-
-    /// Store `total` and give the previous reading (None the first time).
-    pub fn swap(&mut self, provider: &str, total: f64) -> Option<f64> {
-        self.dirty = true;
-        self.last.insert(provider.to_string(), total)
-    }
-
-    pub fn take_save(&mut self) -> Option<String> {
-        std::mem::take(&mut self.dirty).then(|| serde_json::to_string(&self.last).unwrap_or_default())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,17 +388,5 @@ mod tests {
         assert_eq!(r, ["netflix"]);
         // Next: « Review » enters the 2-minute window at 10:28.
         assert_eq!(next_check(&ev, &rules, now), Some(now + chrono::Duration::minutes(28)));
-    }
-
-    #[test]
-    fn revenue_celebrates_the_largest_milestone_crossed_upward() {
-        let ms = [1000.0, 3000.0, 5000.0];
-        assert_eq!(milestone_crossed(900.0, 3200.0, &ms), Some(3000.0));
-        assert_eq!(milestone_crossed(3200.0, 3300.0, &ms), None);
-        assert_eq!(milestone_crossed(5200.0, 900.0, &ms), None, "falling never celebrates");
-        let mut r = Revenue::default();
-        assert_eq!(r.swap("stripe", 10.0), None);
-        assert_eq!(r.swap("stripe", 20.0), Some(10.0));
-        assert_eq!(revenue_bucket(30 * 86_400_000 - 1), 0);
     }
 }

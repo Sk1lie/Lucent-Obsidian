@@ -99,12 +99,3 @@ pub fn mark(ui: &mut Ui, r: [f32; 4], id: &str, s: f32) -> f32 {
     super::brand::brand(ui, id, ui.at(r, 10.0, s), r[1] + (r[3] - s) / 2.0, s);
     10.0 + s + 8.0
 }
-
-/// A count badge (`-end-1.5 -top-1.5`) on the top end corner of a `s` px mark at offset 10.
-pub fn badge(ui: &mut Ui, r: [f32; 4], s: f32, label: &str, fill: lucent_render::Rgba) {
-    let bw = (ui.measure(label, 9.0, 700) + 8.0).max(15.0);
-    let top = r[1] + (r[3] - s) / 2.0 - 6.0;
-    let x = ui.at(r, 10.0 + s + 6.0 - bw, bw);
-    ui.quad(lucent_render::Quad::new(x, top, bw, 15.0, fill).radius(7.5));
-    ui.label_ltr(label, 9.0, 700, x, bw, top + 7.5, Align::Center, [1.0; 4]);
-}

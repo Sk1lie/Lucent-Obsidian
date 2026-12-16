@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use super::Lang;
 
 /// `"key": "value"` pairs of one TS object literal starting at `start` and ending at the first
-/// line that is just `}` / `};` (values keep their TS escapes; see `unescape`).
-pub(crate) fn pairs(src: &str, start: &str) -> Vec<(String, String)> {
+/// line that is just `}` / `};` (borrowing directly from `src` so unescaped entries allocate nothing).
+pub(crate) fn pairs<'a>(src: &'a str, start: &str) -> Vec<(&'a str, &'a str)> {
     let from = src.find(start).unwrap_or_else(|| panic!("{start} not found")) + start.len();
     let body = &src[from..from + src[from..].find("\n}").expect("object end")];
     let mut strings = Vec::new(); // (literal, followed by ':')
@@ -27,7 +27,7 @@ pub(crate) fn pairs(src: &str, start: &str) -> Vec<(String, String)> {
             }
         }
         let colon = body[end + 1..].trim_start().starts_with(':');
-        strings.push((body[i + 1..end].to_string(), colon));
+        strings.push((&body[i + 1..end], colon));
     }
     let mut out = Vec::new();
     let mut it = strings.into_iter();
@@ -188,6 +188,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("devices.settings", "Bluetooth settings", "Paramètres Bluetooth"),
     ("widget.notifications.name", "Notifications", "Notifications"),
     ("widget.notifications.desc", "Windows' notification center: read, open or clear what apps sent you", "Le centre de notifications de Windows : lire, ouvrir ou effacer ce que les applications ont envoyé"),
+    ("widget.antigravity.name", "Antigravity", "Antigravity"),
+    ("widget.antigravity.desc", "Google Antigravity model quotas and reset timers", "Quotas des modèles Google Antigravity et minuteries de réinitialisation"),
     ("notifications.none", "No new notifications", "Aucune nouvelle notification"),
     ("notifications.clearAll", "Clear all", "Tout effacer"),
     ("notifications.off", "Access is off", "Accès désactivé"),
@@ -199,14 +201,114 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
     ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
     ("settings.minimizedOpacity", "Visibility of minimized apps", "Visibilité des applications réduites"),
+    ("settings.wallpaper", "Wallpaper", "Fond d'écran"),
+    ("settings.wallpaperEnable", "Live wallpaper engine", "Moteur de fonds d'écran animés"),
+    ("settings.wallpaperEnableHint", "Native hardware-decoded video, WGSL shaders and animated images behind desktop icons with zero WebView overhead.", "Vidéos décodées matériellement, shaders WGSL et images animées derrière les icônes du bureau, 100 % natif."),
+    ("settings.wallpaperDisplay", "Display & layout", "Écrans et mise en page"),
+    ("settings.wallpaperMode", "Multi-monitor mode", "Mode multi-écrans"),
+    ("settings.wallpaperClone", "Same on all monitors", "Identique sur tous les écrans"),
+    ("settings.wallpaperPerMonitor", "Per monitor", "Par écran"),
+    ("settings.wallpaperFit", "Scaling", "Mise à l'échelle"),
+    ("settings.wallpaperFitCover", "Fill (Cover)", "Remplir (Cover)"),
+    ("settings.wallpaperFitContain", "Fit (Contain)", "Ajuster (Contain)"),
+    ("settings.wallpaperFitStretch", "Stretch", "Étirer"),
+    ("settings.wallpaperLibrary", "Wallpaper library", "Bibliothèque de fonds d'écran"),
+    ("settings.wallpaperAdd", "Add file…", "Ajouter un fichier…"),
+    ("settings.wallpaperSteamImport", "Import Steam Workshop", "Importer Steam Workshop"),
+    ("settings.wallpaperFilterAll", "All", "Tous"),
+    ("settings.wallpaperFilterBuiltin", "Built-in", "Intégrés"),
+    ("settings.wallpaperFilterVideo", "Video", "Vidéo"),
+    ("settings.wallpaperFilterShader", "Shaders", "Shaders"),
+    ("settings.wallpaperFilterImage", "Images", "Images"),
+    ("settings.wallpaperPerf", "Optimization & power", "Optimisation et énergie"),
+    ("settings.wallpaperFps", "Shader FPS limit", "Limite FPS des shaders"),
+    ("settings.wallpaperFpsNative", "Native", "Natif"),
+    ("settings.wallpaperPauseOccluded", "Pause when a window covers the screen", "Mettre en pause si une fenêtre couvre l'écran"),
+    ("settings.wallpaperPauseOccludedHint", "Evaluated per monitor: covered screens drop to 0% GPU while visible screens keep animating.", "Évalué par écran : les écrans couverts tombent à 0 % GPU pendant que les écrans visibles continuent."),
+    ("settings.wallpaperDeepUnload", "Deep unload in Game Mode", "Déchargement complet en mode jeu"),
+    ("settings.wallpaperDeepUnloadHint", "Releases video decoders, RAM buffers and VRAM while a game runs, then restores seamlessly.", "Libère les décodeurs vidéo, tampons RAM et VRAM pendant les jeux, puis reprend sans coupure."),
+    ("settings.wallpaperPauseBattery", "Pause on battery", "Mettre en pause sur batterie"),
+    ("settings.wallpaperRamBuffer", "Keep lightweight videos in RAM", "Garder les vidéos légères en RAM"),
+    ("settings.wallpaperRamBufferHint", "Buffers looping videos up to 64 MB in memory for zero disk I/O. Freed automatically in Game Mode.", "Charge les vidéos en boucle jusqu'à 64 Mo en mémoire pour zéro accès disque. Libéré en mode jeu."),
+    ("widget.ping.name", "Ping", "Ping"),
+    ("widget.ping.desc", "Live latency, packet loss sparkline and download speed test", "Latence en direct, pertes de paquets et test de vitesse"),
+    ("ping.gateway", "Gateway", "Passerelle"),
+    ("ping.custom", "Custom", "Personnalisé"),
+    ("ping.apply", "Apply", "Appliquer"),
+    ("ping.current", "Current", "Actuel"),
+    ("ping.avg", "Average", "Moyenne"),
+    ("ping.minMax", "Min – Max", "Min – Max"),
+    ("ping.jitter", "Jitter", "Gigue"),
+    ("ping.loss", "Packet loss (60)", "Perte de paquets (60)"),
+    ("ping.lossShort", "Loss", "Perte"),
+    ("ping.speedtest", "Test download speed", "Tester la vitesse"),
+    ("ping.cancel", "Cancel test", "Annuler le test"),
+    ("ping.download", "Download", "Téléchargement"),
+    ("settings.ping", "Ping & speed test", "Ping et test de vitesse"),
+    ("settings.pingTarget", "Target", "Cible"),
+    ("settings.pingHost", "Custom host", "Hôte personnalisé"),
+    ("settings.pingInterval", "Interval", "Intervalle"),
+    ("widget.screenshot.name", "Screenshot", "Capture d'écran"),
+    ("widget.screenshot.desc", "Region, window, full screen, color picker and offline OCR", "Zone, fenêtre, plein écran, pipette et OCR hors ligne"),
+    ("screenshot.region", "Region", "Zone"),
+    ("screenshot.window", "Window", "Fenêtre"),
+    ("screenshot.screen", "Full screen", "Plein écran"),
+    ("screenshot.picker", "Color picker", "Pipette"),
+    ("screenshot.ocr", "Recognize text (OCR)", "Reconnaître le texte (OCR)"),
+    ("screenshot.copyToggle", "Copy to clipboard", "Copier dans le presse-papiers"),
+    ("screenshot.saveToggle", "Save to Pictures\\Screenshots", "Enregistrer dans Images\\Screenshots"),
+    ("screenshot.openFolder", "Open folder", "Ouvrir le dossier"),
+    ("screenshot.copied", "Screenshot copied", "Capture copiée"),
+    ("screenshot.saved", "Screenshot saved", "Capture enregistrée"),
+    ("screenshot.colorCopied", "Color copied", "Couleur copiée"),
+    ("screenshot.ocrCopied", "Text copied (OCR)", "Texte copié (OCR)"),
+    ("screenshot.ocrEmpty", "No text recognized", "Aucun texte reconnu"),
+    ("screenshot.ocrNoPack", "Install a Windows OCR language pack in Settings → Language", "Installez un pack de langue OCR dans Paramètres Windows → Langue"),
+    ("settings.screenshot", "Screenshot & OCR", "Capture d'écran et OCR"),
+    ("settings.screenshotFolder", "Screenshots folder", "Dossier des captures"),
+    ("settings.screenshotHotkey", "Region hotkey", "Raccourci Zone"),
+    ("settings.screenshotOcrHotkey", "OCR hotkey", "Raccourci OCR"),
+    ("settings.screenshotPickerHotkey", "Color picker hotkey", "Raccourci Pipette"),
+    ("settings.hotkeyOff", "Off", "Désactivé"),
+    ("settings.hotkeyTaken", "Already used by another app", "Déjà utilisé par une autre application"),
+    ("widget.qr.name", "QR Code", "Code QR"),
+    ("widget.qr.desc", "Turn clipboard text or links into a scannable QR code", "Transforme le texte ou un lien du presse-papiers en code QR"),
+    ("qr.placeholder", "Type text or URL…", "Saisissez un texte ou une URL…"),
+    ("qr.fromClipboard", "From clipboard", "Depuis le presse-papiers"),
+    ("qr.empty", "Paste or type text to generate a QR code", "Collez ou saisissez du texte pour générer un code QR"),
+    ("qr.tooLong", "Text is too long for a readable QR code (max {max} bytes)", "Texte trop long pour un code QR lisible (max {max} octets)"),
+    ("qr.error", "Could not encode QR code", "Impossible d'encoder le code QR"),
+    ("widget.phone-link.name", "Phone Link", "Lien téléphone"),
+    ("widget.phone-link.desc", "Share clipboard, files and remote controls with your phone over Wi-Fi", "Partagez presse-papiers, fichiers et télécommande avec votre téléphone en Wi-Fi"),
+    ("phoneLink.offHint", "Turn on to start a local Wi-Fi server and scan the QR code from your phone. Nothing to install on mobile.", "Activez pour démarrer un serveur Wi-Fi local et scanner le code QR depuis votre téléphone. Rien à installer sur mobile."),
+    ("phoneLink.firewallHint", "Windows Firewall may ask for permission on first start.", "Le pare-feu Windows peut demander une autorisation au premier démarrage."),
+    ("phoneLink.waiting", "Waiting for phone…", "En attente du téléphone…"),
+    ("phoneLink.connected", "Phone connected ({n})", "Téléphone connecté ({n})"),
+    ("phoneLink.sendClip", "Send clipboard", "Envoyer le presse-papiers"),
+    ("phoneLink.resetToken", "Reset token", "Réinitialiser le jeton"),
+    ("phoneLink.openFolder", "Open downloads folder", "Ouvrir le dossier de réception"),
+    ("phoneLink.dropHint", "Drop files onto this widget to send them to your phone.", "Déposez des fichiers sur ce widget pour les envoyer vers votre téléphone."),
+    ("phoneLink.sharedCount", "Shared with phone: {n} file(s)", "Partagé avec le téléphone : {n} fichier(s)"),
+    ("settings.phoneLink", "Phone Link", "Lien téléphone"),
+    ("settings.phoneLinkFolder", "Received files folder", "Dossier des fichiers reçus"),
+    ("widget.all-batteries.name", "All Batteries", "Toutes les batteries"),
+    ("widget.all-batteries.desc", "Laptop and peripheral batteries in one auto-resizing tile", "Batterie du PC portable et périphériques dans une tuile adaptative"),
+    ("allBatteries.laptop", "Laptop battery", "Batterie du PC"),
+    ("allBatteries.powerSettings", "Power & battery settings", "Paramètres d'alimentation"),
 ];
 
-/// Values are leaked: a dictionary lives for the whole process (one per language used, about 100 KB).
+/// Unescaped keys and values borrow straight from `include_str!`; only values with `\` escapes allocate.
 fn dictionary(lang: Lang) -> &'static Dict {
     static DICTS: [OnceLock<Dict>; 16] = [const { OnceLock::new() }; 16];
     DICTS[lang as usize].get_or_init(|| {
         let (src, start) = source(lang);
-        let mut d: Dict = pairs(src, start).into_iter().map(|(k, v)| (&*Box::leak(k.into_boxed_str()), &*Box::leak(unescape(&v).into_boxed_str()))).collect();
+        let mut d: Dict = pairs(src, start)
+            .into_iter()
+            .map(|(k, v)| {
+                let val: &'static str = if v.contains('\\') { Box::leak(unescape(v).into_boxed_str()) } else { v };
+                (k, val)
+            })
+            .collect();
         for &(k, en, fr) in NATIVE {
             match lang {
                 Lang::Fr => d.entry(k).or_insert(fr),

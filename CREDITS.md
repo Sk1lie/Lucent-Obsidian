@@ -1,5 +1,9 @@
 # Credits
 
+## Upstream
+
+This repository is a fork of [Lucent Obsidian](https://github.com/Ayoub-Yone/Lucent-Obsidian) by [Ayoub-Yone](https://github.com/Ayoub-Yone) and its contributors, licensed under the MIT License.
+
 ## Orchard Core (concepts only)
 
 Lucent's module vocabulary borrows ideas from [Orchard Core](https://github.com/OrchardCMS/OrchardCore),
@@ -20,7 +24,8 @@ No Orchard Core source code, assets or text are included in Lucent.
 ## Libraries
 
 Dependencies keep their own licenses, listed in `Cargo.toml` and the crates' manifests (winit, wgpu, the `windows`
-crate, rusqlite, reqwest and the others). `vendor/glyphon` is a patched copy of
+crate, rusqlite, reqwest, qrcode, tungstenite, naga and the others). `vendor/glyphon` is a patched copy of
 [glyphon](https://github.com/grovesNL/glyphon) (MIT, Apache 2.0 or zlib). The Inter typeface is under the SIL Open Font
 License (`crates/lucent-render/fonts/Inter-LICENSE.txt`). Glyphs come from [Lucide](https://lucide.dev) (ISC).
+The built-in `Liquid` wallpaper shader (`crates/lucent-wallpaper/src/shaders/liquid_ribbon.wgsl`) is a native WGSL port inspired by RetroArch Pipeline Ribbon (Steam Workshop `3656537021`).
 Brand logos belong to their owners.

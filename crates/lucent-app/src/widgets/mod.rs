@@ -26,17 +26,16 @@ mod calendar;
 mod clipboard;
 mod clock;
 mod day;
-mod dev;
 pub mod devices;
 mod folder;
 pub(crate) mod media;
 pub use media::{frame_file, frame_ratio, frame_with_ratio, FRAME_MAX_RATIO};
 mod notifications;
-pub mod prayer;
+mod phone_link;
+mod ping;
 mod provider;
-mod revenue;
+mod screenshot;
 mod search;
-mod social;
 mod start;
 pub mod system;
 mod tray;
@@ -149,6 +148,8 @@ pub struct Item {
     pub instance: String,
     pub widget: String,
     pub span: Span,
+    /// Optional custom pixel width set by dragging the widget's trailing edge.
+    pub width: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +158,8 @@ struct StoredItem {
     instance_id: String,
     widget_id: String,
     span: String,
+    #[serde(default)]
+    width: Option<f32>,
 }
 
 /// `DEFAULT_LAYOUT` of WidgetRegistry.ts.
@@ -174,12 +177,13 @@ const DEFAULT_LAYOUT: &[(&str, &str, &str)] = &[
 ];
 
 /// Widgets whose only size is `auto`.
-const AUTO_ONLY: &[&str] = &["apps", "media-frame", "hidden-tray", "usb", "folder"];
+const AUTO_ONLY: &[&str] = &["apps", "media-frame", "hidden-tray", "usb", "folder", "all-batteries"];
 
 /// Widgets whose trailing edge drags their width smoothly (stored as `ratio` in their note `<widget>:<instance>`).
 pub const FREE_WIDTH: &[&str] = &["media-frame", "folder"];
 
 /// Width in tile heights of a free-width widget, from its note id.
+#[allow(dead_code)]
 pub fn note_ratio(data: &Data, id: &str) -> f32 {
     match id.split_once(':') {
         Some(("folder", _)) => folder::ratio(data.get(&format!("note:{id}")).as_str().unwrap_or_default()),
@@ -189,6 +193,7 @@ pub fn note_ratio(data: &Data, id: &str) -> f32 {
 }
 
 /// Its note with the width replaced (clamped to what that widget allows).
+#[allow(dead_code)]
 pub fn note_with_ratio(data: &Data, id: &str, ratio: f32) -> String {
     match id.split_once(':') {
         Some(("folder", _)) => folder::with_ratio(data.get(&format!("note:{id}")).as_str().unwrap_or_default(), ratio),
@@ -199,15 +204,14 @@ pub fn note_with_ratio(data: &Data, id: &str, ratio: f32) -> String {
 
 /// Every widget id of the registry, with its default span (`apps` is the dock's own app strip).
 pub const KNOWN: &[(&str, &str)] = &[
-    ("apps", "auto"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
+    ("apps", "auto"), ("claude", "2x1"), ("chatgpt", "2x1"), ("gemini", "2x1"), ("antigravity", "2x1"), ("grok", "2x1"), ("deepseek", "2x1"), ("glm", "2x1"),
     ("media-frame", "auto"), ("media", "2x1"), ("screen-time", "2x1"), ("calendar", "2x1"), ("pomodoro", "2x1"), ("todos", "2x1"),
-    ("day-timeline", "3x1"), ("clipboard", "2x1"), ("notes", "1x1"), ("stripe", "3x1"), ("polar", "2x1"), ("dodo", "2x1"),
-    ("datafast", "2x1"), ("gmail", "2x1"), ("x", "1x1"), ("youtube", "1x1"), ("instagram", "1x1"), ("tiktok", "1x1"),
-    ("github", "3x1"), ("leetcode", "2x1"), ("api-counter", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
+    ("day-timeline", "3x1"), ("clipboard", "2x1"), ("notes", "1x1"), ("quick-toggles", "2x1"), ("cpu", "1x1"), ("ram", "1x1"),
     ("mic", "2x1"), ("top-cpu", "2x1"), ("top-ram", "2x1"), ("gpu", "1x1"), ("cpu-temp", "1x1"), ("network", "2x1"),
-    ("battery", "1x1"), ("device-battery", "2x1"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
-    ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"), ("prayer", "2x1"),
-    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("links", "1x1"), ("wifi", "1x1"),
+    ("battery", "1x1"), ("device-battery", "2x1"), ("all-batteries", "auto"), ("storage", "1x1"), ("hidden-tray", "auto"), ("usb", "auto"), ("brightness", "1x1"), ("volume", "1x1"),
+    ("ping", "2x1"), ("screenshot", "1x1"), ("phone-link", "1x1"),
+    ("keyboard", "1x1"), ("clock", "1x1"), ("search", "2x1"), ("world-clocks", "3x1"), ("weather", "2x1"),
+    ("recent", "2x1"), ("sun", "2x1"), ("folders", "2x1"), ("stopwatch", "1x1"), ("desktops", "2x1"), ("shelf", "1x1"), ("folder", "auto"), ("games", "2x1"), ("launcher", "1x1"), ("notifications", "1x1"), ("wifi", "1x1"),
 ];
 
 /// The stored layout (`kv.layout`, JSON) as `sanitizeLayout` reads it: unknown widgets and repeated instances
@@ -215,13 +219,13 @@ pub const KNOWN: &[(&str, &str)] = &[
 /// off in Settings (`disabledModules`) are left out, as the dock does (the stored layout keeps them).
 pub fn layout(json: Option<&str>, disabled: &[String]) -> Vec<Item> {
     let stored: Option<Vec<StoredItem>> = json.and_then(|j| serde_json::from_str(j).ok());
-    let raw: Vec<(String, String, String)> = match stored {
-        Some(items) => items.into_iter().map(|i| (i.instance_id, i.widget_id, i.span)).collect(),
-        None => DEFAULT_LAYOUT.iter().map(|&(a, b, c)| (a.into(), b.into(), c.into())).collect(),
+    let raw: Vec<(String, String, String, Option<f32>)> = match stored {
+        Some(items) => items.into_iter().map(|i| (i.instance_id, i.widget_id, i.span, i.width)).collect(),
+        None => DEFAULT_LAYOUT.iter().map(|&(a, b, c)| (a.into(), b.into(), c.into(), None)).collect(),
     };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (instance, widget, span) in raw {
+    for (instance, widget, span, width) in raw {
         let Some(&(_, default)) = KNOWN.iter().find(|(id, _)| *id == widget) else { continue };
         if instance.is_empty() || !seen.insert(instance.clone()) || disabled.contains(&widget) {
             continue;
@@ -232,14 +236,21 @@ pub fn layout(json: Option<&str>, disabled: &[String]) -> Vec<Item> {
             Some(s) if !auto && s != Span::Auto => s,
             _ => Span::parse(default).unwrap_or(Span::One),
         };
-        out.push(Item { instance, widget, span });
+        let width = (!auto).then_some(width).flatten().filter(|w| w.is_finite() && *w >= 40.0).map(|w| w.clamp(40.0, 500.0).round());
+        out.push(Item { instance, widget, span, width });
     }
     out
 }
 
-/// `kv.layout` as the Tauri app stores it: `[{ instanceId, widgetId, span }]`.
+/// `kv.layout` as the Tauri app stores it: `[{ instanceId, widgetId, span, width? }]`.
 pub fn layout_json(items: &[Item]) -> String {
-    let v: Vec<serde_json::Value> = items.iter().map(|i| serde_json::json!({ "instanceId": i.instance, "widgetId": i.widget, "span": i.span.as_str() })).collect();
+    let v: Vec<serde_json::Value> = items
+        .iter()
+        .map(|i| match i.width {
+            Some(w) => serde_json::json!({ "instanceId": i.instance, "widgetId": i.widget, "span": i.span.as_str(), "width": w.round() }),
+            None => serde_json::json!({ "instanceId": i.instance, "widgetId": i.widget, "span": i.span.as_str() }),
+        })
+        .collect();
     serde_json::Value::Array(v).to_string()
 }
 
@@ -280,6 +291,10 @@ pub enum Need {
     Sun,
     /// The games installed on this PC (Gaming Hub).
     Games,
+    /// IPv4 ICMP ping monitor (worker exits when not demanded).
+    Ping,
+    /// Phone Link widget presence (stops LAN server immediately when widget is removed).
+    PhoneLink,
 }
 
 /// What a widget sees while it paints.
@@ -332,6 +347,8 @@ pub trait DockWidget {
     }
     /// The flyout just opened (reset a query, ask for fresh data).
     fn opened(&mut self, _acts: &mut Vec<Act>) {}
+    /// The flyout just closed (release transient state/caches).
+    fn closed(&mut self) {}
     /// Data it reads, `open` = its flyout is open.
     fn needs(&self, _open: bool) -> Vec<Need> {
         Vec::new()
@@ -352,6 +369,9 @@ pub trait DockWidget {
 
 pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
     system::make(id)
+        .or_else(|| ping::make(id))
+        .or_else(|| screenshot::make(id))
+        .or_else(|| phone_link::make(id))
         .or_else(|| devices::make(id))
         .or_else(|| audio::make(id))
         .or_else(|| media::make(id))
@@ -361,7 +381,6 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| clipboard::make(id))
         .or_else(|| notifications::make(id))
         .or_else(|| weather::make(id))
-        .or_else(|| prayer::make(id))
         .or_else(|| utility::make(id))
         .or_else(|| calendar::make(id))
         .or_else(|| day::make(id))
@@ -369,9 +388,6 @@ pub fn make(id: &str) -> Option<Box<dyn DockWidget>> {
         .or_else(|| games::make(id))
         .or_else(|| workspace::make(id))
         .or_else(|| ai::make(id))
-        .or_else(|| social::make(id))
-        .or_else(|| revenue::make(id))
-        .or_else(|| dev::make(id))
         .or_else(|| folder::make(id))
 }
 
@@ -440,7 +456,7 @@ pub const MENU: &str = "system-menu";
 impl Widgets {
     pub fn new(items: Vec<Item>) -> Widgets {
         let (mut items, mut inst): (Vec<Item>, Vec<Box<dyn DockWidget>>) = items.into_iter().filter(|i| i.widget != "apps").filter_map(|i| make(&i.widget).map(|w| (i, w))).unzip();
-        items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto });
+        items.push(Item { instance: MENU.into(), widget: MENU.into(), span: Span::Auto, width: None });
         inst.push(start::make());
         Widgets { tile_clip: None, widths: vec![0.0; items.len()], tiles: vec![[0.0; 4]; items.len()], items, inst, data: Data::default(), input: Input::default(), flyout: None, want_icons: Vec::new(), want_pictures: Vec::new(), side: false, pending: Vec::new() }
     }
@@ -525,9 +541,13 @@ impl Widgets {
     }
 
     pub fn close(&mut self) -> bool {
-        match &mut self.flyout {
-            Some(f) if !f.closing => {
+        let idx = self.flyout.as_ref().filter(|f| !f.closing).map(|f| f.index);
+        match (&mut self.flyout, idx) {
+            (Some(f), Some(i)) => {
                 f.closing = true;
+                if let Some(w) = self.inst.get_mut(i) {
+                    w.closed();
+                }
                 true
             }
             _ => false,
@@ -540,6 +560,11 @@ impl Widgets {
         } else if !has_flyout {
             self.close();
         } else {
+            if let Some(prev) = self.open_index() {
+                if let Some(w) = self.inst.get_mut(prev) {
+                    w.closed();
+                }
+            }
             self.inst[i].opened(acts);
             // From a shown neighbour: no fade, the card slides over from where that one is.
             let slide = self.flyout.as_ref().filter(|f| !f.closing && f.alpha > 0.5 && f.rect[3] > 0.0).map(|f| (f.rect, 0.0));
@@ -561,7 +586,7 @@ impl Widgets {
     pub fn measure(&mut self, cx: &CxParts, m: &mut dyn Measure) -> &[f32] {
         for (i, w) in self.inst.iter_mut().enumerate() {
             let c = cx.cx(&self.data, &self.items[i].instance);
-            let width = w.width(&c, m, span_on(self.items[i].span, self.side), cx.size).max(0.0);
+            let width = self.items[i].width.unwrap_or_else(|| w.width(&c, m, span_on(self.items[i].span, self.side), cx.size)).max(0.0);
             // A side column stays slim: a tile is at most `SIDE_TILE` wide there (its text is shortened).
             self.widths[i] = if self.side { width.min(SIDE_TILE) } else { width };
         }
@@ -821,7 +846,7 @@ mod tests {
         let missing: Vec<&str> = KNOWN.iter().map(|&(id, _)| id).filter(|&id| id != "apps" && make(id).is_none()).collect();
         let allowed: Vec<&str> = if lucent_core::win32::power::has_battery() { Vec::new() } else { vec!["battery"] };
         assert_eq!(missing, allowed, "no native widget for {missing:?}");
-        assert_eq!(KNOWN.len(), 62, "the WebView registry has 55 widgets, plus the native folder, device batteries, Gaming Hub, Games, Notifications, Lucent links and Wi-Fi");
+        assert_eq!(KNOWN.len(), 53, "known widgets match the catalog");
     }
 
     #[test]
@@ -842,6 +867,16 @@ mod tests {
         assert_eq!(span_width(&s, Span::One), 100.0);
         assert_eq!(span_width(&s, Span::Two), 206.0);
         assert_eq!(span_width(&s, Span::Three), 312.0);
+        // Custom pixel width round-trips through layout_json and is omitted when None.
+        let items = vec![
+            Item { instance: "dev-1".into(), widget: "device-battery".into(), span: Span::One, width: Some(132.0) },
+            Item { instance: "clk-1".into(), widget: "clock".into(), span: Span::One, width: None },
+        ];
+        let json = layout_json(&items);
+        assert!(json.contains("\"width\":132.0") || json.contains("\"width\":132"));
+        let back = layout(Some(&json), &[]);
+        assert_eq!(back[0].width, Some(132.0));
+        assert_eq!(back[1].width, None);
         assert_eq!(card_radius(22.0, &s), 16.0);
     }
 

@@ -3,7 +3,7 @@
 
 use lucent_render::{Quad, Rgba};
 
-use super::ui::{Ui, glyph};
+use super::ui::Ui;
 use crate::ui::paint::Align;
 use crate::ui::theme::rgba;
 
@@ -37,17 +37,6 @@ pub fn arc(ui: &mut Ui, c: (f32, f32), r: f32, a0: f32, a1: f32, w: f32, color: 
     }
 }
 
-/// `Ring`: a track circle and the share `pct` (0..100) of it from 12 o'clock, clockwise.
-pub fn ring(ui: &mut Ui, c: (f32, f32), size: f32, stroke_w: f32, pct: f32, color: Rgba) {
-    let r = (size - stroke_w) / 2.0;
-    let track = ui.t().track;
-    ui.quad(Quad::new(c.0 - r - stroke_w / 2.0, c.1 - r - stroke_w / 2.0, 2.0 * r + stroke_w, 2.0 * r + stroke_w, [0.0; 4]).radius(r + stroke_w / 2.0).border(stroke_w, track));
-    let v = pct.clamp(0.0, 100.0) / 100.0;
-    if v > 0.0 {
-        arc(ui, c, r, 0.0, 360.0 * v, stroke_w, color);
-    }
-}
-
 fn tile(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba) {
     ui.quad(Quad::new(x, y, s, s, bg).radius(7.0 * s / 22.0));
 }
@@ -58,7 +47,7 @@ fn letter(ui: &mut Ui, x: f32, y: f32, s: f32, bg: Rgba, l: &str, ink: Rgba) {
 }
 
 /// Provider tiles drawn from their SVG artwork (`svg`); the rest are letter / glyph tiles.
-const SVG_IDS: [&str; 15] = ["claude", "gemini", "chatgpt", "grok", "deepseek", "glm", "stripe", "dodo", "x", "gmail", "youtube", "instagram", "tiktok", "github", "leetcode"];
+const SVG_IDS: [&str; 7] = ["claude", "gemini", "antigravity", "chatgpt", "grok", "deepseek", "glm"];
 
 /// The provider's tile at `(x, y)`, `s` px square: the rasterized SVG once its icon layer is loaded, the quad
 /// drawing below until then (first frame) and for the letter tiles.
@@ -93,6 +82,12 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
                 stroke(ui, p(12.0, 12.0), p(12.0 + dx * 10.0, 12.0 + dy * 10.0), 1.0 * k, white);
             }
         }
+        "antigravity" => {
+            let (a, b, d) = (rgba(0x0F, 0x17, 0x2A, 1.0), rgba(0x25, 0x63, 0xEB, 1.0), rgba(0x38, 0xBD, 0xF8, 1.0));
+            ui.quad(Quad::new(x, y, s, s, b).radius(7.0 * s / 22.0).ramp(2.0, [0.0, 0.55, 1.0], [a, b, d]));
+            polyline(ui, &[p(5.0, 19.0), p(12.0, 4.0), p(19.0, 19.0)], 2.4 * k, white);
+            stroke(ui, p(8.5, 14.5), p(15.5, 14.5), 2.0 * k, white);
+        }
         "chatgpt" => {
             tile(ui, x, y, s, rgba(0x10, 0xA3, 0x7F, 1.0));
             let hex = [p(12.0, 3.0), p(19.8, 7.5), p(19.8, 16.5), p(12.0, 21.0), p(4.2, 16.5), p(4.2, 7.5), p(12.0, 3.0)];
@@ -120,60 +115,6 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
             tile(ui, x, y, s, rgba(0x1F, 0x2A, 0x44, 1.0));
             polyline(ui, &[p(6.0, 6.0), p(18.0, 6.0), p(6.0, 18.0), p(18.0, 18.0)], 2.4 * k, rgba(0x8A, 0xB4, 0xFF, 1.0));
         }
-        "stripe" => letter(ui, x, y, s, rgba(0x63, 0x5B, 0xFF, 1.0), "S", white),
-        "polar" => {
-            tile(ui, x, y, s, rgba(0x0B, 0x0B, 0x0F, 1.0));
-            let r = 8.0 * k;
-            ui.quad(Quad::new(c.0 - r, c.1 - r, 2.0 * r, 2.0 * r, [0.0; 4]).radius(r).border(2.0 * k, white));
-            ui.quad(Quad::new(c.0 - 3.5 * k, c.1 - r, 7.0 * k, 2.0 * r, [0.0; 4]).radius(3.5 * k).border(2.0 * k, white));
-        }
-        "dodo" => letter(ui, x, y, s, rgba(0xF5, 0xB1, 0x00, 1.0), "D", rgba(0x11, 0x11, 0x11, 1.0)),
-        "datafast" => {
-            tile(ui, x, y, s, rgba(0xE5, 0x48, 0x4D, 1.0));
-            ui.glyph(glyph::BOLT, s * 0.6, c.0, c.1, white);
-        }
-        "gmail" => {
-            tile(ui, x, y, s, white);
-            let red = rgba(0xEA, 0x43, 0x35, 1.0);
-            polyline(ui, &[p(5.0, 18.0), p(5.0, 7.0), p(12.0, 12.5), p(19.0, 7.0), p(19.0, 18.0)], 2.4 * k, red);
-        }
-        "x" => letter(ui, x, y, s, [0.0, 0.0, 0.0, 1.0], "X", white),
-        "youtube" => {
-            tile(ui, x, y, s, rgba(0xFF, 0x00, 0x33, 1.0));
-            ui.glyph(glyph::PLAY, s * 0.5, c.0 + s * 0.03, c.1, white);
-        }
-        "instagram" => {
-            let (a, b, d) = (rgba(0xFE, 0xDA, 0x75, 1.0), rgba(0xD6, 0x29, 0x76, 1.0), rgba(0x4F, 0x5B, 0xD5, 1.0));
-            ui.quad(Quad::new(x, y, s, s, b).radius(7.0 * s / 22.0).ramp(2.0, [0.0, 0.55, 1.0], [a, b, d]));
-            let w = 16.0 * k;
-            ui.quad(Quad::new(c.0 - w / 2.0, c.1 - w / 2.0, w, w, [0.0; 4]).radius(5.0 * k).border(2.2 * k, white));
-            let r = 3.6 * k;
-            ui.quad(Quad::new(c.0 - r, c.1 - r, 2.0 * r, 2.0 * r, [0.0; 4]).radius(r).border(2.2 * k, white));
-            let (q, r) = (p(17.0, 7.0), 1.0 * k);
-            ui.quad(Quad::new(q.0 - r, q.1 - r, 2.0 * r, 2.0 * r, white).radius(r));
-        }
-        "tiktok" => {
-            tile(ui, x, y, s, [0.0, 0.0, 0.0, 1.0]);
-            ui.glyph(glyph::MUSIC, s * 0.55, c.0, c.1, white);
-        }
-        "github" => {
-            tile(ui, x, y, s, rgba(0x24, 0x29, 0x2F, 1.0));
-            let (q, r) = (p(12.0, 10.0), 6.0 * k);
-            ui.quad(Quad::new(q.0 - r, q.1 - r, 2.0 * r, 2.0 * r, [0.0; 4]).radius(r).border(2.0 * k, white));
-            stroke(ui, p(9.0, 21.0), p(9.0, 17.5), 2.0 * k, white);
-            stroke(ui, p(15.0, 21.0), p(15.0, 17.5), 2.0 * k, white);
-            polyline(ui, &[p(9.0, 17.5), p(6.5, 17.3), p(4.5, 15.5)], 2.0 * k, white);
-        }
-        "leetcode" => {
-            tile(ui, x, y, s, rgba(0x1A, 0x1A, 0x1A, 1.0));
-            polyline(ui, &[p(14.0, 4.0), p(7.0, 11.5), p(14.0, 19.0)], 2.4 * k, rgba(0xFF, 0xA1, 0x16, 1.0));
-            stroke(ui, p(10.0, 12.0), p(19.0, 12.0), 2.4 * k, rgba(0xB3, 0xB3, 0xB3, 1.0));
-        }
-        "api_counter" => {
-            let accent = ui.t().accent;
-            tile(ui, x, y, s, accent);
-            ui.glyph(glyph::PULSE, s * 0.58, c.0, c.1, white);
-        }
         other => {
             let hover = ui.t().card_hover;
             let l = other.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
@@ -189,14 +130,15 @@ pub fn brand(ui: &mut Ui, id: &str, x: f32, y: f32, s: f32) {
 /// 24-unit artwork scaled to 64 % and centred, exactly as the React component draws it. None for ids without an
 /// official mark (Polar, DataFast, unknown ids): those stay drawn with quads.
 pub fn svg(id: &str) -> Option<String> {
-    // Official marks (Simple Icons / LobeHub), the same file BrandGlyph in components/ui.tsx renders.
-    let logos: serde_json::Value = serde_json::from_str(include_str!("../../assets/brandLogos.json")).ok()?;
+    // Official marks (Simple Icons / LobeHub), parsed once per process instead of per icon decode.
+    static LOGOS: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+    let logos = LOGOS.get_or_init(|| serde_json::from_str(include_str!("../../assets/brandLogos.json")).ok()).as_ref()?;
     let logo = logos.get(id)?;
     let (bg, inner) = (logo["svgBg"].as_str()?, logo["art"].as_str()?);
     // CSS `linear-gradient(135deg, …)` runs top-left -> bottom-right, `45deg` bottom-left -> top-right.
     let defs = match id {
         "gemini" => r##"<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4F8DF7"/><stop offset="0.6" stop-color="#9B72F2"/><stop offset="1" stop-color="#D96570"/></linearGradient>"##,
-        "instagram" => r##"<linearGradient id="bg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#FEDA75"/><stop offset="0.3" stop-color="#FA7E1E"/><stop offset="0.6" stop-color="#D62976"/><stop offset="0.85" stop-color="#962FBF"/><stop offset="1" stop-color="#4F5BD5"/></linearGradient>"##,
+        "antigravity" => r##"<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0F172A"/><stop offset="0.55" stop-color="#2563EB"/><stop offset="1" stop-color="#38BDF8"/></linearGradient>"##,
         _ => "",
     };
     let r = 24.0 * 7.0 / 22.0;
